@@ -3232,13 +3232,13 @@ fun HistoryScreen(vm: RoomGuardViewModel, onBack: () -> Unit) {
             item { Text("아직 저장된 기록이 없어요. 홈에서 원스톱 점검을 해 보세요.", color = RG.Sub, fontSize = 14.sp) }
         }
         items(vm.history, key = { it.time }) { r ->
-            var open by remember { mutableStateOf(false) }
+            var expanded by remember { mutableStateOf(false) }
             val c = when {
                 r.score >= 85 -> Level.OK.color()
                 r.score >= 60 -> Level.WARN.color()
                 else -> Level.DANGER.color()
             }
-            GlassCard(Modifier.fillMaxWidth().padding(vertical = 5.dp), padding = 14.dp, onClick = { open = !open }) {
+            GlassCard(Modifier.fillMaxWidth().padding(vertical = 5.dp), padding = 14.dp, onClick = { expanded = !expanded }) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(
                         Modifier.size(48.dp).clip(CircleShape).background(c.copy(alpha = 0.14f)).border(2.dp, c, CircleShape),
@@ -3249,9 +3249,9 @@ fun HistoryScreen(vm: RoomGuardViewModel, onBack: () -> Unit) {
                         Text(r.place, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                         Text(formatTime(r.time), fontSize = 12.sp, color = RG.Sub, fontFamily = Mono)
                     }
-                    Text(if (open) "▴" else "▾", color = RG.Sub, fontSize = 16.sp)
+                    Text(if (expanded) "▴" else "▾", color = RG.Sub, fontSize = 16.sp)
                 }
-                if (open) {
+                if (expanded) {
                     r.lines.forEach { Text(it, fontSize = 13.sp, color = RG.Sub, lineHeight = 18.sp, modifier = Modifier.padding(top = 4.dp)) }
                     Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         SmallPill("리포트 공유", RG.Cyan) {
