@@ -35,7 +35,7 @@ import org.robolectric.annotation.GraphicsMode
 /** CI에서 화면을 PNG로 찍어 screenshots 브랜치에 올린다 (디자인 검수용, 앱에는 포함 안 됨) */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [34], qualifiers = "w393dp-h852dp-night-xxhdpi")
+@Config(sdk = [35], qualifiers = "w393dp-h852dp-night-xxhdpi")
 class ScreenshotTest {
     @get:Rule
     val rule = createComposeRule()

@@ -84,7 +84,7 @@ dependencies {
 val robolectricRuntime: Configuration by configurations.creating
 
 dependencies {
-    robolectricRuntime("org.robolectric:android-all-instrumented:14-robolectric-10818077-i7")
+    robolectricRuntime("org.robolectric:android-all-instrumented:15-robolectric-12650502-i7")
 }
 
 tasks.withType<Test>().configureEach {
