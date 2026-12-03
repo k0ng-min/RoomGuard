@@ -3579,7 +3579,7 @@ fun BleScreen(vm: RoomGuardViewModel) {
                     Column(Modifier.weight(1f)) {
                         Text(d.name.ifBlank { d.kind }, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1)
                         Text(
-                            "${d.kind} · ${fmtDist(bleDistance(d.rssi))} · ${d.rssi}dBm" + (if (d.note.isNotBlank()) "\n${d.note}" else ""),
+                            (if (d.name.isBlank()) "" else "${d.kind} · ") + "${fmtDist(bleDistance(d.rssi))} · ${d.rssi}dBm" + (if (d.note.isNotBlank()) "\n${d.note}" else ""),
                             fontSize = 12.sp, color = RG.Sub, lineHeight = 16.sp,
                         )
                     }
