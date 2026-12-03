@@ -1,0 +1,1938 @@
+@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+
+package com.seol.roomguard
+
+/*
+ * 룸가드(RoomGuard) — 숙소(호텔·모텔·에어비앤비) 몰카·와이파이·추적기 점검 앱
+ *
+ * 탭 구성
+ *  1. 렌즈   : 후면 카메라 + 플래시 깜빡임으로 렌즈 역반사(retro-reflection) 자동 탐지 / 전면 카메라 적외선 LED 탐지
+ *  2. 와이파이: 연결된 와이파이 보안 수준, 이블 트윈(가짜 AP), DNS·HTTP·HTTPS 변조, 주변 카메라 핫스팟 탐지
+ *  3. 기기   : 같은 와이파이에 붙은 IP 카메라 탐지 (포트 스캔 + RTSP/HTTP 지문 + ONVIF·UPnP·mDNS 탐색)
+ *  4. 블루투스: AirTag·SmartTag·Tile 등 추적기와 카메라 이름 BLE 기기 탐지
+ *  5. 점검   : 육안 점검 체크리스트 + 자기장 센서
+ *
+ * 참고한 오픈소스 (Apache-2.0)
+ *  - maluta/privacy-scanner : 카메라 포트·HTTP/RTSP 시그니처·카메라 제조사 OUI 목록
+ *  - seemoo-lab/AirGuard    : BLE 추적기 판별 규칙(애플 Find My 상태 바이트, 삼성/Tile/Chipolo/Pebblebee/구글 UUID)
+ *  - frizensami/lapd        : 렌즈 반사점 단일 프레임 필터(작은 크기·원형도·정사각 bbox) 아이디어
+ */
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Application
+import android.bluetooth.BluetoothManager
+import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanResult as BleScanResult
+import android.bluetooth.le.ScanSettings
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.location.LocationManager
+import android.media.AudioManager
+import android.media.ToneGenerator
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.Uri
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.Bundle
+import android.os.ParcelUuid
+import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.provider.Settings
+import android.util.Size
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.Camera
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.net.ConnectException
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.HttpURLConnection
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.MulticastSocket
+import java.net.NetworkInterface
+import java.net.Socket
+import java.net.SocketTimeoutException
+import java.net.URL
+import java.net.URLDecoder
+import java.security.cert.X509Certificate
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLException
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sqrt
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Activity
+// ═════════════════════════════════════════════════════════════════════════════
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContent { RoomGuardTheme { App() } }
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 공통 모델 · 유틸
+// ═════════════════════════════════════════════════════════════════════════════
+
+enum class Level { OK, INFO, WARN, DANGER }
+
+data class Finding(val level: Level, val title: String, val detail: String = "")
+
+fun Level.color(): Color = when (this) {
+    Level.OK -> Color(0xFF3DDC97)
+    Level.INFO -> Color(0xFF8AB4F8)
+    Level.WARN -> Color(0xFFFFC857)
+    Level.DANGER -> Color(0xFFFF5C5C)
+}
+
+fun Level.label(): String = when (this) {
+    Level.OK -> "안전"
+    Level.INFO -> "참고"
+    Level.WARN -> "주의"
+    Level.DANGER -> "위험"
+}
+
+fun Context.hasPerm(p: String): Boolean =
+    ContextCompat.checkSelfPermission(this, p) == PackageManager.PERMISSION_GRANTED
+
+fun requiredPermissions(): Array<String> {
+    val p = mutableListOf(
+        Manifest.permission.CAMERA,
+        Manifest.permission.ACCESS_FINE_LOCATION,
+        Manifest.permission.ACCESS_COARSE_LOCATION,
+    )
+    if (Build.VERSION.SDK_INT >= 31) {
+        p += Manifest.permission.BLUETOOTH_SCAN
+        p += Manifest.permission.BLUETOOTH_CONNECT
+    }
+    if (Build.VERSION.SDK_INT >= 33) p += Manifest.permission.NEARBY_WIFI_DEVICES
+    return p.toTypedArray()
+}
+
+/** VPN이 아닌 실제 와이파이 네트워크를 찾는다. */
+@Suppress("DEPRECATION")
+fun findWifiNetwork(cm: ConnectivityManager): Network? {
+    fun isWifi(n: Network): Boolean {
+        val c = cm.getNetworkCapabilities(n) ?: return false
+        return c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+            !c.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+    }
+    cm.activeNetwork?.let { if (isWifi(it)) return it }
+    return cm.allNetworks.firstOrNull { isWifi(it) }
+}
+
+fun ipToInt(a: Inet4Address): Int = a.address.fold(0) { acc, b -> (acc shl 8) or (b.toInt() and 0xFF) }
+fun intToIp(v: Int) = "${v ushr 24 and 0xFF}.${v ushr 16 and 0xFF}.${v ushr 8 and 0xFF}.${v and 0xFF}"
+
+/** MAC 앞 6자리(OUI). 로컬 관리(랜덤) 주소면 제조사를 알 수 없으므로 null. */
+fun ouiOf(mac: String?): String? {
+    val h = mac?.replace(":", "")?.replace("-", "")?.uppercase() ?: return null
+    if (h.length < 6) return null
+    val first = h.substring(0, 2).toIntOrNull(16) ?: return null
+    if (first and 0x02 != 0) return null
+    return h.substring(0, 6)
+}
+
+fun readUpTo(ins: InputStream, max: Int, stopAtHeaderEnd: Boolean = false): ByteArray {
+    val out = ByteArrayOutputStream()
+    val b = ByteArray(2048)
+    try {
+        while (out.size() < max) {
+            val n = ins.read(b)
+            if (n <= 0) break
+            out.write(b, 0, n)
+            if (stopAtHeaderEnd && String(out.toByteArray(), Charsets.ISO_8859_1).contains("\r\n\r\n")) break
+        }
+    } catch (_: Exception) {
+    }
+    return out.toByteArray()
+}
+
+@Suppress("DEPRECATION")
+fun vibrate(ctx: Context) {
+    try {
+        val v: Vibrator = if (Build.VERSION.SDK_INT >= 31) {
+            ctx.getSystemService(VibratorManager::class.java).defaultVibrator
+        } else {
+            ctx.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+        }
+        v.vibrate(VibrationEffect.createOneShot(250, VibrationEffect.DEFAULT_AMPLITUDE))
+    } catch (_: Exception) {
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 시그니처 데이터 (privacy-scanner, AirGuard 참고)
+// ═════════════════════════════════════════════════════════════════════════════
+
+object Signatures {
+    private fun oui(vendor: String, list: String): Map<String, String> =
+        list.trim().split(Regex("\\s+")).associateWith { vendor }
+
+    /** 카메라 전문 제조사 OUI — 이 제조사 AP/기기면 거의 확실히 카메라·녹화기 */
+    val CAMERA_OUI: Map<String, String> =
+        oui(
+            "Hikvision", """
+            00BC99 040312 04EECD 083BC1 085411 08A189 08CC81 0C75D2 1012FB 1868CB 188025 240F9B
+            2428FD 2432AE 244845 2857BE 2CA59C 340962 3C1BF8 40ACBF 4419B6 4447CC 44A642 48785B
+            4C1F86 4C62DF 4CBD8F 4CF5DC 50E538 548C81 54C415 5803FB 5850ED 5C345B 64DB8B 686DBC
+            743FC2 80489F 807C62 80BEAF 80F5AE 849459 849A40 88DE39 8C22D2 8CE748 94E1AC 988B0A
+            989DE5 98DF82 98F112 A0FF0C A41437 A42902 A44BD9 A4A459 A4D5C2 ACCB51 ACB92F B4A382
+            BC2978 BC5E33 BC9B5E BCAD28 BCBAC2 C0517E C056E3 C06DED C42F90 C8A702 D4E853 DC07F8
+            DCD26A E0BAAD E0CA3C E0DF13 E4D58B E8A0ED ECA971 ECC89C F84DFC FC9FFD 24B105
+            """
+        ) + oui("EZVIZ", "0CA64C 20BBBC 34C6DD 54D60D 588FCF 64244D 64F2FB 78A6A0 78C1AE 94EC13 AC1C26 EC97E0 F47018") +
+            oui(
+                "Dahua", """
+            08EDED 14A78B 24526A 30DDAA 38AF29 3CE36B 3CEF8C 407AA4 4C11BF 4C99E8 5CF51A 64FD29
+            6C1C71 74C929 8CE9B4 9002A9 98F9CC 9C1463 A0BD1D A8CA87 B44C3B BC325F C0395A C4AAC4
+            D4430E E02EFE E0508B E4246C F4B1C2 F8CE07 FC5F49 FCB69D
+            """
+            ) + oui("Amcrest", "00651E 9C8ECD A06032") +
+            oui("Uniview", "48EA63 6CF17E 88263F C47905") +
+            oui("Axis", "00408C ACCC8E B8A44F E82725") +
+            oui("Reolink", "EC71DB") +
+            oui("Wyze", "2CAA8E 7C78B2 80482C D03F27 F0C88B") +
+            oui("Blink", "3CA070 70AD43 74AB93 F074C1") +
+            oui("Arlo", "486264 A41162 FC9C98") +
+            oui("Foscam", "C0562D C8D719 008E10 E0B9E5 001EF2") +
+            oui("Yi/샤오미 카메라", "78025E 7811DC 34CE00 04CF8C 28D127 58A60B 641327") +
+            oui("Eufy", "98F1B1 78C57D 8CEEA7")
+
+    /** 카메라에도 많이 쓰이지만 다른 IoT에도 쓰이는 칩 제조사 (단독으론 약한 신호) */
+    val IOT_OUI: Map<String, String> = oui(
+        "Espressif(ESP32)", """
+        240AC4 2462AB 30AEA4 3C71BF 4C11AE 5CCF7F 600194 807D3A 84CCA8 84F3EB A020A6 A4CF12
+        ACD074 B4E62D BCDDC2 C44F33 CC50E3 D8A01D DC4F22 EC94CB ECFABC 840D8E 3C6105 7C9EBD
+        94B97E C82B96 E868E7 083AF2 34865D 10521C 48E729 98CDAC 3CE90E 8CAAB5 9C9C1F E09806
+        A848FA 2CF432 24A160 18FE34 68C63A
+        """
+    )
+
+    /** 소형 몰카·IP카메라 앱이 쓰는 와이파이 핫스팟 이름 패턴 */
+    val CAM_SSID_STRONG = listOf(
+        Regex("^MV\\d{6,}", RegexOption.IGNORE_CASE),          // V380 계열
+        Regex("^GW_AP_", RegexOption.IGNORE_CASE),              // Yoosee
+        Regex("(HD)?WIFI[-_ ]?CAM", RegexOption.IGNORE_CASE),
+        Regex("IP[-_ ]?CAM", RegexOption.IGNORE_CASE),
+        Regex("^IPC[-_\\d]", RegexOption.IGNORE_CASE),
+        Regex("MINI[-_ ]?(CAM|DV)", RegexOption.IGNORE_CASE),
+        Regex("SPY|HIDDEN", RegexOption.IGNORE_CASE),
+        Regex("^(YCC365|CARECAM|LOOKCAM|ICSEE|XMJP|JOOAN|HICAM|BVCAM|ECAM|PIX[-_]?LINK|CLOUDCAM|CAMHI|DVR|NVR)", RegexOption.IGNORE_CASE),
+        Regex("CAMERA|[-_]CAM\\b|^CAM[-_\\d]", RegexOption.IGNORE_CASE),
+    )
+
+    /** IoT 기기 초기 설정용 이름 (카메라일 수도, 플러그일 수도) */
+    val CAM_SSID_WEAK = listOf(
+        Regex("^(SmartLife|Tuya|ESP_|ESP32|ESP-|A9[-_]|LK-|XM[-_]|HAP-|Tapo_Cam|Tapo_)", RegexOption.IGNORE_CASE),
+    )
+
+    val CAMERA_PORTS = intArrayOf(
+        554, 8554, 80, 443, 8080, 8443, 8000, 8200, 37777, 34567, 34599,
+        9000, 1935, 5000, 6667, 8899, 7070, 9527, 49152,
+    )
+
+    val HTTP_HIGH = listOf(
+        "ipcam", "ip camera", "ipcamera", "netcam", "network camera", "webcam", "web camera",
+        "camera", "dvr", "nvr", "surveillance", "cctv", "hikvision", "dahua", "amcrest", "reolink",
+        "foscam", "wyze", "onvif", "rtsp://", "live view", "liveview", "netsurveillance", "xmeye",
+        "dnvrs-webs", "app-webs", "hikvision-webs", "dvrdvs-webs", "uc-httpd", "jaws/", "isapi",
+        "cam/realmonitor", "streaming/channels", "webcamxp", "yawcam", "blue iris", "zoneminder",
+        "motioneye", "ivms-", "sadp", "smart viewer", "dvr components",
+    )
+
+    val HTTP_MED = listOf(
+        "stream", "video", "mjpeg", "h.264", "h.265", "snapshot", "motion detect", "playback",
+        "ptz", "night vision", "goahead", "boa/", "thttpd", "mini_httpd", "web service",
+    )
+
+    val SSDP_CAM = listOf(
+        "camera", "ipcam", "ip camera", "webcam", "surveillance", "dvr", "nvr", "networkcamera",
+        "digitalsecuritycamera", "securitycamera", "hikvision", "dahua", "onvif",
+    )
+
+    val MDNS_CAM_HOST = Regex(
+        "(wyze-?cam|ipcam-|camera-|dcs-\\d|hikvision|dahua|reolink|amcrest|yi-home|tapo[-_]c\\d|eufy-?cam|blink)",
+        RegexOption.IGNORE_CASE,
+    )
+
+    val BLE_CAM_NAME = Regex("(cam|ipc|spy|hidden|dvr|nvr|mini[-_ ]?dv|wifi[-_ ]?cam)", RegexOption.IGNORE_CASE)
+
+    // AirGuard 기준 추적기 UUID
+    val UUID_SAMSUNG_TAG: ParcelUuid = ParcelUuid.fromString("0000FD5A-0000-1000-8000-00805F9B34FB")
+    val UUID_SAMSUNG_FMM: ParcelUuid = ParcelUuid.fromString("0000FD69-0000-1000-8000-00805F9B34FB")
+    val UUID_TILE: ParcelUuid = ParcelUuid.fromString("0000FEED-0000-1000-8000-00805F9B34FB")
+    val UUID_TILE2: ParcelUuid = ParcelUuid.fromString("0000FEEC-0000-1000-8000-00805F9B34FB")
+    val UUID_CHIPOLO: ParcelUuid = ParcelUuid.fromString("0000FE33-0000-1000-8000-00805F9B34FB")
+    val UUID_PEBBLEBEE: ParcelUuid = ParcelUuid.fromString("0000FA25-0000-1000-8000-00805F9B34FB")
+    val UUID_GOOGLE_FMDN: ParcelUuid = ParcelUuid.fromString("0000FEAA-0000-1000-8000-00805F9B34FB")
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// ViewModel
+// ═════════════════════════════════════════════════════════════════════════════
+
+data class ApInfo(
+    val ssid: String, val bssid: String, val security: String,
+    val rssi: Int, val freq: Int, val flag: Level, val note: String,
+)
+
+data class WifiReport(
+    val ssid: String?, val security: String?,
+    val findings: List<Finding>, val nearby: List<ApInfo>,
+)
+
+data class HostResult(
+    val ip: String, val ports: List<Int>, val evidence: List<String>,
+    val score: Int, val isGateway: Boolean, val title: String,
+) {
+    val level: Level
+        get() = when {
+            score >= 6 -> Level.DANGER
+            score >= 3 -> Level.WARN
+            else -> Level.INFO
+        }
+}
+
+data class NetReport(val subnet: String, val hosts: List<HostResult>, val notes: List<Finding>)
+
+data class BleDev(
+    val addr: String, val name: String, val rssi: Int,
+    val kind: String, val level: Level, val note: String, val seen: Int,
+)
+
+class RoomGuardViewModel(app: Application) : AndroidViewModel(app) {
+    var wifiReport by mutableStateOf<WifiReport?>(null)
+        private set
+    var wifiBusy by mutableStateOf(false)
+        private set
+
+    var netReport by mutableStateOf<NetReport?>(null)
+        private set
+    var netBusy by mutableStateOf(false)
+        private set
+    var netProgress by mutableFloatStateOf(0f)
+        private set
+    var netStage by mutableStateOf("")
+        private set
+
+    var bleDevices by mutableStateOf<List<BleDev>>(emptyList())
+        private set
+    var bleBusy by mutableStateOf(false)
+        private set
+    var bleProgress by mutableFloatStateOf(0f)
+        private set
+    var bleError by mutableStateOf<String?>(null)
+        private set
+    var bleDone by mutableStateOf(false)
+        private set
+
+    val checks = mutableStateMapOf<Int, Boolean>()
+
+    fun runWifiCheck() {
+        if (wifiBusy) return
+        wifiBusy = true
+        viewModelScope.launch {
+            wifiReport = try {
+                withContext(Dispatchers.IO) { WifiChecker(getApplication()).run() }
+            } catch (e: Exception) {
+                WifiReport(null, null, listOf(Finding(Level.WARN, "검사 중 오류", e.toString())), emptyList())
+            }
+            wifiBusy = false
+        }
+    }
+
+    fun runNetScan() {
+        if (netBusy) return
+        netBusy = true
+        netProgress = 0f
+        viewModelScope.launch {
+            netReport = try {
+                withContext(Dispatchers.IO) {
+                    NetScanner(getApplication()).run { p, s -> netProgress = p; netStage = s }
+                }
+            } catch (e: Exception) {
+                NetReport("", emptyList(), listOf(Finding(Level.WARN, "검사 중 오류", e.toString())))
+            }
+            netBusy = false
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun runBleScan(seconds: Int = 20) {
+        if (bleBusy) return
+        val ctx: Context = getApplication()
+        val adapter = ctx.getSystemService(BluetoothManager::class.java)?.adapter
+        if (adapter == null) { bleError = "이 기기는 블루투스를 지원하지 않아요"; return }
+        if (!adapter.isEnabled) { bleError = "블루투스를 켜고 다시 눌러 주세요"; return }
+        val scanner = adapter.bluetoothLeScanner
+        if (scanner == null) { bleError = "블루투스 스캐너를 열 수 없어요"; return }
+
+        val found = ConcurrentHashMap<String, BleDev>()
+        val cb = object : ScanCallback() {
+            override fun onScanResult(callbackType: Int, result: BleScanResult) = handle(result)
+            override fun onBatchScanResults(results: MutableList<BleScanResult>) = results.forEach { handle(it) }
+            override fun onScanFailed(errorCode: Int) { bleError = "스캔 실패 (코드 $errorCode) — 잠시 후 다시 시도" }
+            private fun handle(r: BleScanResult) {
+                val addr = r.device?.address ?: return
+                val (kind, level, note) = classifyBle(r)
+                val prev = found[addr]
+                val name = r.scanRecord?.deviceName.orEmpty().ifBlank { prev?.name.orEmpty() }
+                val rssi = if (prev == null) r.rssi else (prev.rssi * 2 + r.rssi) / 3
+                found[addr] = BleDev(addr, name, rssi, kind, level, note, (prev?.seen ?: 0) + 1)
+            }
+        }
+        val order = compareByDescending<BleDev> { it.level.ordinal }.thenByDescending { it.rssi }
+        bleBusy = true; bleError = null; bleProgress = 0f; bleDone = false
+        viewModelScope.launch {
+            try {
+                val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
+                scanner.startScan(null, settings, cb)
+                for (i in 1..seconds) {
+                    delay(1000)
+                    bleProgress = i / seconds.toFloat()
+                    bleDevices = found.values.sortedWith(order)
+                }
+            } catch (e: SecurityException) {
+                bleError = "블루투스 권한이 필요해요"
+            } catch (e: Exception) {
+                bleError = "스캔 오류: ${e.message}"
+            } finally {
+                try { scanner.stopScan(cb) } catch (_: Exception) {}
+                bleDevices = found.values.sortedWith(order)
+                bleBusy = false
+                bleDone = true
+            }
+        }
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 1) 렌즈 탐지 — 플래시 깜빡임 검증 + 반사점 필터 + 프레임 추적
+// ═════════════════════════════════════════════════════════════════════════════
+
+/**
+ * 원리: 카메라 렌즈는 빛을 들어온 방향 그대로 되돌려 보내서(역반사) 플래시를 비추면 작고 아주 밝은 점으로 보인다.
+ *  - 작고 동그란, 주변보다 훨씬 밝은 점만 후보로 (LAPD의 단일 프레임 필터)
+ *  - 플래시를 1.1초 켜고 0.55초 끈다. 켤 때만 보이고 끄면 사라지는 점 = 반사체(렌즈 의심),
+ *    끌 때도 보이는 점 = 스스로 빛나는 광원(대기 LED, 조명) → 제외
+ *  - 여러 프레임 동안 같은 자리에 있어야 확정(노이즈 제거), 폰이 빨리 움직이면 판정 보류(자이로)
+ */
+class TorchPhase {
+    @Volatile var on = true
+    @Volatile var changedAt = 0L
+    @Volatile var cycling = false
+}
+
+class MotionGate : SensorEventListener {
+    @Volatile var rate = 0f
+    override fun onSensorChanged(e: SensorEvent) {
+        val x = e.values[0]; val y = e.values[1]; val z = e.values[2]
+        rate = sqrt(x * x + y * y + z * z)
+    }
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+}
+
+enum class SpotState { CHECKING, SUSPECT, LIGHT }
+
+data class SpotView(val id: Int, val u: Float, val v: Float, val r: Float, val state: SpotState, val strong: Boolean)
+
+data class LensFrame(val spots: List<SpotView>, val aspect: Float, val status: String)
+
+class LensAnalyzer(
+    private val phase: TorchPhase,
+    private val motion: MotionGate,
+    private val irMode: Boolean,
+    private val mirror: Boolean,
+    private val sink: (LensFrame) -> Unit,
+) : ImageAnalysis.Analyzer {
+
+    private companion object {
+        const val STEP = 2            // 2x2 최대값 풀링 → 640x480 기준 320x240 격자
+        const val MAX_AREA = 36       // 격자 기준 최대 반사점 넓이
+        const val MATCH_D = 0.06f     // 프레임 간 같은 점으로 볼 거리(정규화 좌표)
+        const val TTL_MS = 1600L
+        const val SETTLE_MS = 230L    // 플래시 전환 직후 무시 구간
+        const val MAX_TRACKS = 60
+    }
+
+    private class Track(val id: Int, var u: Float, var v: Float, var r: Float, var lastSeen: Long) {
+        var hitsOn = 0
+        var seenThisOff = false
+        var offSeen = 0       // 플래시 꺼진 구간에서도 보인 횟수 → 광원
+        var offVanished = 0   // 플래시 꺼지자 사라진 횟수 → 반사체(렌즈 의심)
+    }
+
+    private class Blob(val u: Float, val v: Float, val r: Float, val contrast: Int)
+
+    private var lum = IntArray(0)
+    private var mark = ByteArray(0)
+    private var stack = IntArray(0)
+    private var row = ByteArray(0)
+    private val tracks = ArrayList<Track>()
+    private var nextId = 1
+    private var lastPhaseOn = true
+    private var offFrames = 0
+
+    override fun analyze(image: ImageProxy) {
+        try {
+            process(image)
+        } catch (_: Throwable) {
+        } finally {
+            image.close()
+        }
+    }
+
+    private fun process(image: ImageProxy) {
+        val now = SystemClock.elapsedRealtime()
+        val w = image.width
+        val h = image.height
+        val rot = image.imageInfo.rotationDegrees
+        val plane = image.planes[0]
+        val buf = plane.buffer
+        val rs = plane.rowStride
+        val ps = plane.pixelStride
+        val gw = w / STEP
+        val gh = h / STEP
+        val n = gw * gh
+        if (lum.size != n) { lum = IntArray(n); mark = ByteArray(n); stack = IntArray(n) }
+        if (row.size < rs) row = ByteArray(rs)
+        java.util.Arrays.fill(lum, 0)
+
+        // Y 평면 → 최대값 풀링 격자
+        for (y in 0 until gh * STEP) {
+            buf.position(y * rs)
+            val len = min(rs, buf.remaining())
+            buf.get(row, 0, len)
+            val base = (y / STEP) * gw
+            for (gx in 0 until gw) {
+                var m = 0
+                for (k in 0 until STEP) {
+                    val idx = (gx * STEP + k) * ps
+                    if (idx < len) {
+                        val v = row[idx].toInt() and 0xFF
+                        if (v > m) m = v
+                    }
+                }
+                if (m > lum[base + gx]) lum[base + gx] = m
+            }
+        }
+        var sum = 0L
+        for (i in 0 until n) sum += lum[i]
+        val mean = (sum / n).toInt()
+
+        val thr = if (irMode) min(245, max(150, mean + 90)) else min(250, max(220, mean + 100))
+        val minContrast = if (irMode) 70 else 90
+        java.util.Arrays.fill(mark, 0)
+        val blobs = ArrayList<Blob>()
+
+        for (i in 0 until n) {
+            if (mark[i].toInt() != 0 || lum[i] < thr) continue
+            var sp = 0
+            stack[sp++] = i; mark[i] = 1
+            var area = 0; var minX = gw; var maxX = 0; var minY = gh; var maxY = 0
+            var sx = 0L; var sy = 0L; var peak = 0
+            while (sp > 0) {
+                val c = stack[--sp]
+                val cx = c % gw
+                val cy = c / gw
+                area++; sx += cx; sy += cy
+                if (cx < minX) minX = cx; if (cx > maxX) maxX = cx
+                if (cy < minY) minY = cy; if (cy > maxY) maxY = cy
+                if (lum[c] > peak) peak = lum[c]
+                if (cx > 0) { val nb = c - 1; if (mark[nb].toInt() == 0 && lum[nb] >= thr) { mark[nb] = 1; stack[sp++] = nb } }
+                if (cx < gw - 1) { val nb = c + 1; if (mark[nb].toInt() == 0 && lum[nb] >= thr) { mark[nb] = 1; stack[sp++] = nb } }
+                if (cy > 0) { val nb = c - gw; if (mark[nb].toInt() == 0 && lum[nb] >= thr) { mark[nb] = 1; stack[sp++] = nb } }
+                if (cy < gh - 1) { val nb = c + gw; if (mark[nb].toInt() == 0 && lum[nb] >= thr) { mark[nb] = 1; stack[sp++] = nb } }
+            }
+            // ── 단일 프레임 필터 ──
+            if (area > MAX_AREA) continue                                         // 너무 큼(조명·창문·거울면)
+            if (minX <= 1 || minY <= 1 || maxX >= gw - 2 || maxY >= gh - 2) continue // 화면 가장자리
+            val bw = maxX - minX + 1
+            val bh = maxY - minY + 1
+            if (abs(bw - bh) > max(1, max(bw, bh) / 2)) continue                  // 길쭉함(금속 모서리 반사)
+            if (area >= 4 && area.toFloat() / (bw * bh) < 0.5f) continue          // 원형도 낮음
+            val pad = max(3, max(bw, bh))
+            val ring = ringMean(minX - pad, minY - pad, maxX + pad, maxY + pad, gw, gh)
+            val contrast = peak - ring
+            if (contrast < minContrast) continue                                  // 주변도 밝음(흰 벽 반사)
+            val bx = (sx.toFloat() / area + 0.5f) / gw
+            val by = (sy.toFloat() / area + 0.5f) / gh
+            val (u0, v0) = toUpright(bx, by, rot)
+            blobs += Blob(if (mirror) 1f - u0 else u0, v0, max(bw, bh).toFloat() / gw, contrast)
+        }
+        blobs.sortByDescending { it.contrast }
+        val cand = if (blobs.size > 20) blobs.subList(0, 20) else blobs
+
+        // ── 플래시 위상 · 움직임 ──
+        val moving = motion.rate > 1.0f
+        val cycling = phase.cycling
+        val phaseOn = !cycling || phase.on
+        val settling = cycling && now - phase.changedAt < SETTLE_MS
+
+        if (cycling && phaseOn && !lastPhaseOn) {
+            // 꺼짐 구간 종료 → 판정
+            if (offFrames >= 2) {
+                for (t in tracks) {
+                    if (t.seenThisOff) t.offSeen++ else if (t.hitsOn > 0) t.offVanished++
+                }
+            }
+            for (t in tracks) t.seenThisOff = false
+            offFrames = 0
+        }
+        lastPhaseOn = phaseOn
+
+        if (!moving && !settling) {
+            if (!phaseOn) offFrames++
+            match(cand, phaseOn, now)
+        }
+        tracks.removeAll { now - it.lastSeen > TTL_MS }
+
+        val views = ArrayList<SpotView>()
+        for (t in tracks) {
+            val st = stateOf(t, cycling) ?: continue
+            val recent = now - t.lastSeen < 700
+            if (st != SpotState.SUSPECT && !recent) continue
+            views += SpotView(t.id, t.u, t.v, t.r, st, t.offVanished >= 2)
+        }
+
+        val aspect = if (rot == 90 || rot == 270) h.toFloat() / w else w.toFloat() / h
+        val status = when {
+            moving -> "천천히 움직여 주세요 (흔들려서 판정 보류)"
+            !irMode && mean > 150 -> "주변이 밝아요. 불을 끄면 렌즈 반사가 훨씬 잘 보여요"
+            irMode && mean > 70 -> "불을 끄고 어둡게 해야 적외선 LED가 보여요"
+            irMode -> "어두운 곳에서 빛나는 점(보라·흰색)을 찾는 중…"
+            cycling -> "플래시를 깜빡여 렌즈 반사를 확인하는 중…"
+            else -> "플래시가 없어 계속 반짝이는 점만 찾아요"
+        }
+        sink(LensFrame(views, aspect, status))
+    }
+
+    private fun match(blobs: List<Blob>, phaseOn: Boolean, now: Long) {
+        val oldSize = tracks.size
+        val used = BooleanArray(oldSize)
+        val born = ArrayList<Track>()
+        for (b in blobs) {
+            var best = -1
+            var bd = MATCH_D * MATCH_D
+            for (i in 0 until oldSize) {
+                if (used[i]) continue
+                val t = tracks[i]
+                val du = t.u - b.u
+                val dv = t.v - b.v
+                val d = du * du + dv * dv
+                if (d < bd) { bd = d; best = i }
+            }
+            if (best >= 0) {
+                used[best] = true
+                val t = tracks[best]
+                t.u = t.u * 0.6f + b.u * 0.4f
+                t.v = t.v * 0.6f + b.v * 0.4f
+                t.r = b.r
+                t.lastSeen = now
+                if (phaseOn) t.hitsOn++ else t.seenThisOff = true
+            } else if (oldSize + born.size < MAX_TRACKS) {
+                val t = Track(nextId++, b.u, b.v, b.r, now)
+                if (phaseOn) t.hitsOn = 1 else t.seenThisOff = true
+                born += t
+            }
+        }
+        tracks.addAll(born)
+    }
+
+    private fun stateOf(t: Track, cycling: Boolean): SpotState? {
+        if (!cycling) {
+            return when {
+                t.hitsOn >= 10 -> SpotState.SUSPECT
+                t.hitsOn >= 3 -> SpotState.CHECKING
+                else -> null
+            }
+        }
+        if (t.offSeen > 0 && t.offSeen >= t.offVanished) return SpotState.LIGHT
+        if (t.seenThisOff && t.offVanished == 0) return SpotState.LIGHT
+        if (t.hitsOn >= 4 && t.offVanished >= 1) return SpotState.SUSPECT
+        return if (t.hitsOn >= 2) SpotState.CHECKING else null
+    }
+
+    private fun ringMean(x0: Int, y0: Int, x1: Int, y1: Int, gw: Int, gh: Int): Int {
+        val ax = max(0, x0); val ay = max(0, y0)
+        val bx = min(gw - 1, x1); val by = min(gh - 1, y1)
+        var s = 0L
+        var c = 0
+        for (x in ax..bx) { s += lum[ay * gw + x] + lum[by * gw + x]; c += 2 }
+        for (y in ay + 1 until by) { s += lum[y * gw + ax] + lum[y * gw + bx]; c += 2 }
+        return if (c == 0) 255 else (s / c).toInt()
+    }
+
+    private fun toUpright(x: Float, y: Float, rot: Int): Pair<Float, Float> = when (rot) {
+        90 -> Pair(1f - y, x)
+        180 -> Pair(1f - x, 1f - y)
+        270 -> Pair(y, 1f - x)
+        else -> Pair(x, y)
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 2) 와이파이 보안 검사
+// ═════════════════════════════════════════════════════════════════════════════
+
+fun securityOf(cap: String): String = when {
+    cap.contains("WEP") -> "WEP"
+    cap.contains("EAP") -> "WPA-Enterprise"
+    cap.contains("SAE") -> "WPA3"
+    cap.contains("OWE") -> "OWE"
+    cap.contains("WPA2") || cap.contains("RSN") -> "WPA2"
+    cap.contains("WPA") -> "WPA"
+    else -> "OPEN"
+}
+
+fun securityFromType(t: Int): String? = when (t) {
+    0 -> "OPEN"; 1 -> "WEP"; 2 -> "WPA2"; 4 -> "WPA3"; 6 -> "OWE"
+    3, 5, 9, 11, 12 -> "WPA-Enterprise"
+    else -> null
+}
+
+class WifiChecker(private val ctx: Context) {
+
+    @SuppressLint("MissingPermission")
+    @Suppress("DEPRECATION")
+    suspend fun run(): WifiReport {
+        val f = mutableListOf<Finding>()
+        val wm = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        val cm = ctx.getSystemService(ConnectivityManager::class.java)
+        val lm = ctx.getSystemService(LocationManager::class.java)
+
+        if (!wm.isWifiEnabled) f += Finding(Level.INFO, "와이파이가 꺼져 있어요", "켜야 주변 와이파이까지 검사할 수 있어요.")
+        val locOn = if (Build.VERSION.SDK_INT >= 28) lm?.isLocationEnabled ?: true else true
+        if (!locOn) f += Finding(Level.WARN, "위치(GPS)가 꺼져 있어요", "안드로이드는 위치가 켜져 있어야 와이파이 이름과 주변 와이파이 목록을 앱에 알려줘요.")
+
+        try { wm.startScan() } catch (_: Exception) {}
+        delay(3500)
+        val scans = try { wm.scanResults ?: emptyList() } catch (e: SecurityException) { emptyList() }
+
+        // ── 연결된 와이파이 ──
+        val net = findWifiNetwork(cm)
+        val info = wm.connectionInfo
+        var ssid: String? = null
+        var sec: String? = null
+        if (net != null && info != null) {
+            ssid = info.ssid?.removeSurrounding("\"")?.takeIf { it.isNotBlank() && it != "<unknown ssid>" }
+            val bssid = info.bssid?.takeIf { it != "02:00:00:00:00:00" }
+            val match = scans.firstOrNull { it.BSSID.equals(bssid, ignoreCase = true) }
+            sec = match?.let { securityOf(it.capabilities.orEmpty()) }
+                ?: if (Build.VERSION.SDK_INT >= 31) securityFromType(info.currentSecurityType) else null
+
+            when (sec) {
+                "OPEN" -> f += Finding(Level.DANGER, "비밀번호 없는 공개 와이파이", "같은 와이파이의 누구든 내 통신을 엿볼 수 있어요. 로그인·결제는 모바일 데이터나 VPN으로 하세요.")
+                "WEP" -> f += Finding(Level.DANGER, "WEP 암호화", "몇 분이면 뚫리는 옛날 방식이에요. 사실상 공개 와이파이와 같아요.")
+                "WPA" -> f += Finding(Level.WARN, "구형 WPA(TKIP) 암호화", "취약점이 알려진 방식이에요. 중요한 작업은 VPN을 켜고 하세요.")
+                "WPA2" -> f += Finding(Level.INFO, "WPA2 개인용 암호화", "괜찮은 수준이지만 투숙객 모두 같은 비밀번호를 써서, 비번을 아는 사람은 이론상 트래픽을 해독할 수 있어요.")
+                "WPA3" -> f += Finding(Level.OK, "WPA3 암호화", "현재 가장 안전한 와이파이 암호화예요.")
+                "OWE" -> f += Finding(Level.OK, "Enhanced Open(OWE)", "비번은 없지만 기기마다 따로 암호화돼요.")
+                "WPA-Enterprise" -> f += Finding(Level.OK, "기업용(802.1X) 인증", "사용자별로 따로 암호화돼요.")
+            }
+
+            // 이블 트윈: 같은 이름, 다른 보안/제조사
+            if (ssid != null) {
+                val same = scans.filter { it.SSID == ssid }
+                val secs = same.map { securityOf(it.capabilities.orEmpty()) }.toSet()
+                if (secs.size > 1) {
+                    f += Finding(
+                        Level.DANGER, "같은 이름인데 보안 방식이 다른 와이파이",
+                        "'$ssid' : ${secs.joinToString()} — 누군가 똑같은 이름으로 가짜 와이파이(이블 트윈)를 띄웠을 수 있어요. 비밀번호 없는 쪽엔 절대 붙지 마세요.",
+                    )
+                }
+                val vendors = same.mapNotNull { ouiOf(it.BSSID) }.toSet()
+                if (vendors.size > 1) {
+                    f += Finding(
+                        Level.WARN, "같은 이름 와이파이의 공유기 제조사가 달라요",
+                        "제조사 ${vendors.size}곳(${vendors.joinToString()}). 공유기를 섞어 쓴 숙소일 수도 있지만, 가짜 AP일 수도 있어요. 신호가 유독 센 AP가 있다면 의심하세요.",
+                    )
+                }
+            }
+        } else {
+            f += Finding(Level.INFO, "와이파이에 연결돼 있지 않아요", "숙소 와이파이에 연결하고 다시 검사하면 DNS·HTTPS 변조 검사까지 해요.")
+        }
+
+        // 연결 안 된 와이파이 중 같은 이름에 공개/보안 버전이 공존하는 경우
+        scans.filter { !it.SSID.isNullOrBlank() && it.SSID != ssid }
+            .groupBy { it.SSID }
+            .forEach { (s, g) ->
+                val secs = g.map { securityOf(it.capabilities.orEmpty()) }.toSet()
+                if (secs.size > 1 && "OPEN" in secs) {
+                    f += Finding(Level.WARN, "'$s' 이름이 공개/보안 버전으로 동시에 떠 있어요", "숙소 와이파이라면 비밀번호 없는(OPEN) 쪽은 피하세요.")
+                }
+            }
+
+        // ── 네트워크 변조 검사 ──
+        if (net != null) {
+            val caps = cm.getNetworkCapabilities(net)
+            if (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL) == true) {
+                f += Finding(Level.INFO, "로그인 페이지가 있는 와이파이", "호텔 인증 페이지를 통과하기 전엔 아래 DNS·HTTPS 검사가 실패로 보일 수 있어요.")
+            } else if (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == false) {
+                f += Finding(Level.WARN, "인터넷 연결 검증 실패", "와이파이는 연결됐지만 안드로이드가 정상 인터넷으로 확인하지 못했어요.")
+            }
+            val lp = cm.getLinkProperties(net)
+            if (Build.VERSION.SDK_INT >= 28 && lp?.isPrivateDnsActive == true) {
+                f += Finding(Level.OK, "보안 DNS(개인 DNS) 사용 중", lp?.privateDnsServerName ?: "자동 모드")
+            } else {
+                f += Finding(Level.INFO, "보안 DNS 미사용", "설정 > 연결 > 기타 연결 설정 > 개인 DNS에 'dns.google'을 넣으면 DNS 변조를 막을 수 있어요.")
+            }
+            f += dnsCheck(net)
+            f += httpCheck(net)
+            f += tlsCheck(net)
+            val vpn = cm.allNetworks.any { cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true }
+            f += if (vpn) Finding(Level.OK, "VPN 사용 중", "통신이 암호화 터널로 나가서 숙소 망에서 엿보기 어려워요.")
+            else Finding(Level.INFO, "VPN 미사용", "공용 와이파이에선 VPN이 가장 확실한 방어예요.")
+            f += Finding(Level.INFO, "ARP 스푸핑은 직접 탐지 불가", "안드로이드 10부터 앱이 ARP 테이블을 못 읽어요. 대신 DNS·HTTPS 검사가 중간자 공격 흔적을 잡아요.")
+        }
+
+        // ── 주변 와이파이: 카메라 핫스팟 ──
+        val nearby = scans.map { r ->
+            val s = r.SSID.orEmpty()
+            val oui = ouiOf(r.BSSID)
+            val camVendor = oui?.let { Signatures.CAMERA_OUI[it] }
+            val iot = oui?.let { Signatures.IOT_OUI[it] }
+            val strong = Signatures.CAM_SSID_STRONG.any { it.containsMatchIn(s) }
+            val weak = Signatures.CAM_SSID_WEAK.any { it.containsMatchIn(s) }
+            val (lvl, note) = when {
+                camVendor != null -> Level.DANGER to "카메라 제조사($camVendor) 장비가 직접 띄운 와이파이"
+                strong -> Level.WARN to "소형 카메라 앱이 쓰는 핫스팟 이름 패턴"
+                iot != null && (s.isBlank() || weak) -> Level.WARN to "$iot 칩 기기 (저가 IoT·카메라에 흔함)"
+                s.isBlank() && r.level > -50 -> Level.WARN to "아주 가까운 숨김 와이파이 (방 안 기기일 수 있음)"
+                weak -> Level.INFO to "IoT 기기 초기설정용 이름"
+                iot != null -> Level.INFO to "$iot 칩 기기"
+                s.isBlank() -> Level.INFO to "숨김 와이파이"
+                else -> Level.OK to ""
+            }
+            ApInfo(s.ifBlank { "(숨김)" }, r.BSSID.orEmpty(), securityOf(r.capabilities.orEmpty()), r.level, r.frequency, lvl, note)
+        }.sortedWith(compareByDescending<ApInfo> { it.flag.ordinal }.thenByDescending { it.rssi })
+
+        val sus = nearby.filter { it.flag >= Level.WARN }
+        f += if (sus.isNotEmpty()) {
+            Finding(
+                sus.maxOf { it.flag }, "카메라로 의심되는 주변 와이파이 ${sus.size}개",
+                sus.take(6).joinToString("\n") { "• ${it.ssid} (${it.rssi}dBm) — ${it.note}" } +
+                    "\n신호가 -50dBm보다 세면 같은 방일 가능성이 커요. 폰을 들고 움직이며 신호가 가장 세지는 곳을 찾아보세요.",
+            )
+        } else if (nearby.isNotEmpty()) {
+            Finding(Level.OK, "카메라로 보이는 주변 와이파이 없음", "주변 와이파이 ${nearby.size}개를 확인했어요.")
+        } else {
+            Finding(Level.INFO, "주변 와이파이 목록을 못 받았어요", "위치(GPS)와 와이파이를 켜고, 잠시 뒤 다시 검사해 보세요(안드로이드 스캔 횟수 제한: 2분에 4번).")
+        }
+
+        return WifiReport(ssid, sec, f.sortedByDescending { it.level.ordinal }, nearby)
+    }
+
+    private fun resolve(net: Network, host: String): List<InetAddress>? =
+        try { net.getAllByName(host).toList() } catch (_: Exception) { null }
+
+    private fun dnsCheck(net: Network): List<Finding> {
+        val out = mutableListOf<Finding>()
+        val expect = mapOf(
+            "dns.google" to listOf("8.8.8.8", "8.8.4.4", "2001:4860:4860::8888", "2001:4860:4860::8844"),
+            "one.one.one.one" to listOf("1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001"),
+        )
+        var bad = 0
+        var fail = 0
+        for ((host, okList) in expect) {
+            val ok = okList.map { InetAddress.getByName(it) } // IP 리터럴이라 DNS 조회 안 함
+            val got = resolve(net, host)
+            if (got.isNullOrEmpty()) { fail++; continue }
+            val wrong = got.filter { g -> ok.none { it.address.contentEquals(g.address) } }
+            if (wrong.isNotEmpty()) {
+                bad++
+                out += Finding(
+                    Level.DANGER, "DNS 응답이 조작됐어요",
+                    "$host → ${wrong.joinToString { it.hostAddress.orEmpty() }} (정상: ${okList[0]})" +
+                        " — 가짜 사이트로 유도될 수 있어요. 이 와이파이에선 로그인·결제 금지.",
+                )
+            }
+        }
+        val rnd = "rg" + UUID.randomUUID().toString().replace("-", "").take(16) + ".com"
+        resolve(net, rnd)?.firstOrNull()?.let {
+            out += Finding(Level.WARN, "존재하지 않는 주소에도 DNS가 응답해요", "없는 도메인이 ${it.hostAddress}로 연결돼요. 광고를 끼워 넣거나 다른 곳으로 돌리는 DNS일 수 있어요.")
+        }
+        if (bad == 0 && fail == 0) out += Finding(Level.OK, "DNS 응답 정상", "알려진 주소가 올바른 IP로 풀려요.")
+        else if (fail == expect.size) out += Finding(Level.INFO, "DNS 조회 실패", "로그인 페이지 통과 전이거나 인터넷이 막혀 있어요.")
+        return out
+    }
+
+    private fun httpCheck(net: Network): Finding = try {
+        val c = net.openConnection(URL("http://connectivitycheck.gstatic.com/generate_204")) as HttpURLConnection
+        c.instanceFollowRedirects = false
+        c.connectTimeout = 4000
+        c.readTimeout = 4000
+        c.useCaches = false
+        val code = c.responseCode
+        val loc = c.getHeaderField("Location")
+        val bodyLen = try { (if (code >= 400) c.errorStream else c.inputStream)?.use { it.readBytes().size } ?: 0 } catch (_: Exception) { 0 }
+        c.disconnect()
+        when {
+            code == 204 && bodyLen == 0 -> Finding(Level.OK, "HTTP 응답 변조 없음", "평문 HTTP 요청이 원래 응답 그대로 돌아와요.")
+            code in 300..399 -> Finding(Level.WARN, "HTTP 요청이 다른 곳으로 돌려져요", "응답 $code → ${loc ?: "?"}. 로그인 페이지라면 정상, 아니면 트래픽 가로채기를 의심하세요.")
+            else -> Finding(Level.WARN, "HTTP 응답이 바뀌어서 와요", "코드 $code, 본문 ${bodyLen}바이트 (정상은 204·빈 본문). 로그인 페이지이거나 중간에서 응답을 바꾸는 중일 수 있어요.")
+        }
+    } catch (e: Exception) {
+        Finding(Level.INFO, "HTTP 검사 실패", e.javaClass.simpleName)
+    }
+
+    private fun tlsCheck(net: Network): List<Finding> {
+        val urls = listOf("https://www.google.com/generate_204", "https://www.naver.com/", "https://github.com/")
+        val fails = mutableListOf<String>()
+        val issuers = mutableListOf<String>()
+        var ok = 0
+        for (u in urls) {
+            val host = URL(u).host
+            try {
+                val c = net.openConnection(URL(u)) as HttpsURLConnection
+                c.connectTimeout = 5000
+                c.readTimeout = 5000
+                c.instanceFollowRedirects = false
+                c.connect()
+                val cert = c.serverCertificates.firstOrNull() as? X509Certificate
+                cert?.issuerX500Principal?.name?.let { nm ->
+                    val org = Regex("O=([^,]+)").find(nm)?.groupValues?.get(1) ?: nm.take(40)
+                    issuers += "$host: $org"
+                }
+                c.disconnect()
+                ok++
+            } catch (e: SSLException) {
+                fails += "$host(${e.javaClass.simpleName})"
+            } catch (_: Exception) {
+            }
+        }
+        return when {
+            fails.isNotEmpty() -> listOf(
+                Finding(
+                    Level.DANGER, "HTTPS 인증서 검증 실패",
+                    "${fails.joinToString()} — 누군가 암호화 연결 중간에 끼어들었을 수 있어요(중간자 공격). 로그인 페이지 통과 전이 아니라면 이 와이파이를 쓰지 마세요.",
+                ),
+            )
+            ok > 0 -> listOf(Finding(Level.OK, "HTTPS 인증서 정상 ($ok/${urls.size})", issuers.joinToString("\n")))
+            else -> listOf(Finding(Level.INFO, "HTTPS 검사 불가", "인터넷 연결이 안 돼요."))
+        }
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 3) 같은 와이파이의 IP 카메라 탐지
+// ═════════════════════════════════════════════════════════════════════════════
+
+class DiscInfo {
+    var score = 0
+    val evidence = mutableListOf<String>()
+    var name = ""
+}
+
+class Discovery(private val net: Network, private val lp: LinkProperties, private val selfIp: String) {
+    private val map = ConcurrentHashMap<String, DiscInfo>()
+
+    private fun add(ip: String, score: Int, ev: String, name: String = "") {
+        if (ip == selfIp) return
+        val d = map.getOrPut(ip) { DiscInfo() }
+        synchronized(d) {
+            if (ev !in d.evidence) { d.evidence += ev; d.score += score }
+            if (name.isNotBlank() && d.name.isBlank()) d.name = name.take(40)
+        }
+    }
+
+    suspend fun runAll(): Map<String, DiscInfo> = coroutineScope {
+        listOf(
+            async(Dispatchers.IO) { onvif() },
+            async(Dispatchers.IO) { ssdp() },
+            async(Dispatchers.IO) { mdns() },
+        ).awaitAll()
+        map
+    }
+
+    private inline fun receiveLoop(s: DatagramSocket, ms: Long, onPacket: (ip: String, data: ByteArray) -> Unit) {
+        val end = SystemClock.elapsedRealtime() + ms
+        val buf = ByteArray(9000)
+        s.soTimeout = 500
+        while (SystemClock.elapsedRealtime() < end) {
+            val p = DatagramPacket(buf, buf.size)
+            try { s.receive(p) } catch (_: SocketTimeoutException) { continue } catch (_: Exception) { break }
+            val ip = p.address?.hostAddress ?: continue
+            if (ip == selfIp) continue
+            onPacket(ip, p.data.copyOf(p.length))
+        }
+    }
+
+    private fun onvif() {
+        val probe = """<?xml version="1.0" encoding="UTF-8"?><e:Envelope xmlns:e="http://www.w3.org/2003/05/soap-envelope" xmlns:w="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery" xmlns:dn="http://www.onvif.org/ver10/network/wsdl"><e:Header><w:MessageID>uuid:${UUID.randomUUID()}</w:MessageID><w:To e:mustUnderstand="true">urn:schemas-xmlsoap-org:ws:2005:04:discovery</w:To><w:Action e:mustUnderstand="true">http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</w:Action></e:Header><e:Body><d:Probe><d:Types>dn:NetworkVideoTransmitter</d:Types></d:Probe></e:Body></e:Envelope>"""
+        try {
+            DatagramSocket().use { s ->
+                net.bindSocket(s)
+                val msg = probe.toByteArray()
+                val grp = InetAddress.getByName("239.255.255.250")
+                repeat(2) { s.send(DatagramPacket(msg, msg.size, grp, 3702)) }
+                receiveLoop(s, 3500) { ip, data ->
+                    val txt = String(data, Charsets.UTF_8)
+                    if (txt.contains("ProbeMatch")) {
+                        val name = Regex("onvif://www\\.onvif\\.org/name/([^\\s<]+)").find(txt)?.groupValues?.get(1)
+                            ?.let { try { URLDecoder.decode(it, "UTF-8") } catch (_: Exception) { it } }.orEmpty()
+                        val hw = Regex("onvif://www\\.onvif\\.org/hardware/([^\\s<]+)").find(txt)?.groupValues?.get(1).orEmpty()
+                        val extra = listOf(name, hw).filter { it.isNotBlank() }.joinToString(" / ")
+                        add(ip, 6, "ONVIF 카메라 표준 응답" + (if (extra.isNotBlank()) " ($extra)" else ""), name.ifBlank { hw })
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun ssdp() {
+        val msg = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: ssdp:all\r\n\r\n".toByteArray()
+        val servers = ConcurrentHashMap<String, String>()
+        val locations = ConcurrentHashMap<String, String>()
+        try {
+            DatagramSocket().use { s ->
+                net.bindSocket(s)
+                val grp = InetAddress.getByName("239.255.255.250")
+                repeat(2) { s.send(DatagramPacket(msg, msg.size, grp, 1900)) }
+                receiveLoop(s, 3500) { ip, data ->
+                    val txt = String(data, Charsets.ISO_8859_1)
+                    Regex("(?im)^server:\\s*(.+)$").find(txt)?.groupValues?.get(1)?.trim()?.let { servers.putIfAbsent(ip, it) }
+                    Regex("(?im)^location:\\s*(\\S+)").find(txt)?.groupValues?.get(1)?.trim()?.let { locations.putIfAbsent(ip, it) }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        val ips = (servers.keys + locations.keys).toSet()
+        for (ip in ips.take(16)) {
+            val server = servers[ip].orEmpty()
+            var desc = ""
+            locations[ip]?.let { loc ->
+                try {
+                    val c = net.openConnection(URL(loc)) as HttpURLConnection
+                    c.connectTimeout = 1500; c.readTimeout = 1500
+                    desc = String(readUpTo(c.inputStream, 16384), Charsets.UTF_8)
+                    c.disconnect()
+                } catch (_: Exception) {
+                }
+            }
+            fun tag(t: String) = Regex("<$t>([^<]*)</$t>", RegexOption.IGNORE_CASE).find(desc)?.groupValues?.get(1)?.trim().orEmpty()
+            val friendly = tag("friendlyName")
+            val model = listOf(tag("manufacturer"), tag("modelName")).filter { it.isNotBlank() }.joinToString(" ")
+            val hay = "$server $desc".lowercase()
+            val hits = Signatures.SSDP_CAM.filter { hay.contains(it) }
+            if (hits.isNotEmpty()) add(ip, 4, "UPnP 기기 정보에 카메라 흔적: ${hits.take(3).joinToString()}", friendly)
+            else add(ip, 0, "UPnP 기기: ${listOf(friendly, model).filter { it.isNotBlank() }.joinToString(" · ").ifBlank { server }.take(60)}", friendly)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun mdns() {
+        val types = listOf("_rtsp._tcp.local", "_camera._tcp.local", "_onvif._tcp.local", "_nvr._tcp.local", "_axis-video._tcp.local")
+        val q = ByteArrayOutputStream().apply {
+            fun u16(v: Int) { write(v shr 8 and 0xFF); write(v and 0xFF) }
+            u16(0); u16(0); u16(types.size); u16(0); u16(0); u16(0)
+            for (t in types) {
+                t.split('.').filter { it.isNotEmpty() }.forEach { lbl -> val b = lbl.toByteArray(); write(b.size); write(b) }
+                write(0)
+                u16(12)       // PTR
+                u16(0x8001)   // QU(유니캐스트 응답 요청) + IN
+            }
+        }.toByteArray()
+        val grp = InetAddress.getByName("224.0.0.251")
+        val labels = listOf("_rtsp" to "RTSP 스트리밍", "_camera" to "카메라", "_onvif" to "ONVIF", "_nvr" to "녹화기(NVR)", "_axis-video" to "Axis 카메라")
+        val nif = lp.interfaceName?.let { try { NetworkInterface.getByName(it) } catch (_: Exception) { null } }
+        val sock: DatagramSocket = try {
+            MulticastSocket(null).apply {
+                reuseAddress = true
+                bind(InetSocketAddress(5353))
+                if (nif != null) joinGroup(InetSocketAddress(grp, 5353), nif) else joinGroup(grp)
+            }
+        } catch (_: Exception) {
+            try { DatagramSocket() } catch (_: Exception) { return }
+        }
+        try {
+            try { net.bindSocket(sock) } catch (_: Exception) {}
+            repeat(2) { sock.send(DatagramPacket(q, q.size, grp, 5353)) }
+            receiveLoop(sock, 3500) { ip, data ->
+                if (data.size < 12 || (data[2].toInt() and 0x80) == 0) return@receiveLoop // 응답 패킷만
+                val txt = String(data, Charsets.ISO_8859_1)
+                val hits = labels.filter { txt.contains(it.first) }
+                if (hits.isNotEmpty()) add(ip, 5, "mDNS로 ${hits.joinToString { it.second }} 서비스 광고")
+                Signatures.MDNS_CAM_HOST.find(txt)?.let { add(ip, 4, "카메라 이름의 기기(mDNS): ${it.value}", it.value) }
+            }
+        } catch (_: Exception) {
+        } finally {
+            try { sock.close() } catch (_: Exception) {}
+        }
+    }
+}
+
+class NetScanner(private val ctx: Context) {
+
+    suspend fun run(progress: (Float, String) -> Unit): NetReport = coroutineScope {
+        val cm = ctx.getSystemService(ConnectivityManager::class.java)
+        val wm = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        val net = findWifiNetwork(cm)
+            ?: return@coroutineScope NetReport("", emptyList(), listOf(Finding(Level.WARN, "와이파이에 먼저 연결해 주세요", "같은 와이파이에 붙은 기기만 검사할 수 있어요.")))
+        val lp = cm.getLinkProperties(net)
+            ?: return@coroutineScope NetReport("", emptyList(), listOf(Finding(Level.WARN, "네트워크 정보를 못 읽었어요")))
+        val la = lp.linkAddresses.firstOrNull { it.address is Inet4Address }
+            ?: return@coroutineScope NetReport("", emptyList(), listOf(Finding(Level.WARN, "IPv4 주소가 없는 망이에요")))
+        val self = la.address as Inet4Address
+        val selfIp = self.hostAddress.orEmpty()
+        val gw = lp.routes.firstOrNull { it.isDefaultRoute && it.gateway is Inet4Address }?.gateway?.hostAddress
+
+        val notes = mutableListOf<Finding>()
+        val usePrefix = min(30, max(la.prefixLength, 24))
+        if (la.prefixLength < 24) notes += Finding(Level.INFO, "큰 네트워크(/${la.prefixLength})라 내 주변 254개 주소만 검사해요")
+        val mask = -1 shl (32 - usePrefix)
+        val base = ipToInt(self) and mask
+        val count = 1 shl (32 - usePrefix)
+        val targets = (1 until count - 1).map { intToIp(base + it) }.filter { it != selfIp }
+        val subnet = "${intToIp(base)}/$usePrefix"
+
+        val lock = wm.createMulticastLock("roomguard").apply { setReferenceCounted(false) }
+        try {
+            lock.acquire()
+            progress(0.02f, "ONVIF·UPnP·mDNS로 카메라 찾는 중")
+            val discJob = async(Dispatchers.IO) { Discovery(net, lp, selfIp).runAll() }
+
+            val alive = ConcurrentHashMap.newKeySet<String>()
+            val openPorts = ConcurrentHashMap<String, MutableList<Int>>()
+            val sem = Semaphore(128)
+            val ports = Signatures.CAMERA_PORTS
+            val total = targets.size * ports.size
+            val done = AtomicInteger()
+            targets.flatMap { ip -> ports.map { p -> ip to p } }.map { (ip, p) ->
+                async(Dispatchers.IO) {
+                    sem.withPermit {
+                        when (tcpProbe(net, ip, p, 400)) {
+                            1 -> {
+                                alive.add(ip)
+                                openPorts.getOrPut(ip) { java.util.Collections.synchronizedList(mutableListOf<Int>()) }.add(p)
+                            }
+                            0 -> alive.add(ip)
+                        }
+                        val d = done.incrementAndGet()
+                        if (d % 64 == 0 || d == total) progress(0.05f + 0.75f * d / total, "포트 검사 $d/$total")
+                    }
+                }
+            }.awaitAll()
+
+            progress(0.82f, "발견한 기기의 정체 확인 중")
+            val disc = discJob.await()
+            val ips = (openPorts.keys + disc.keys).toSet()
+            val results = ips.map { ip ->
+                async(Dispatchers.IO) { analyzeHost(net, ip, openPorts[ip]?.toList()?.sorted() ?: emptyList(), disc[ip], ip == gw) }
+            }.awaitAll().toMutableList()
+            alive.filter { it !in ips }.forEach { ip ->
+                results += HostResult(ip, emptyList(), listOf(if (ip == gw) "이 망의 공유기(게이트웨이)" else "응답은 하지만 카메라 포트는 닫힘 (폰·노트북 등)"), 0, ip == gw, if (ip == gw) "공유기" else "일반 기기")
+            }
+            progress(1f, "완료")
+
+            val sorted = results.sortedWith(compareByDescending<HostResult> { it.score }.thenBy { it.ip })
+            val danger = sorted.count { it.level == Level.DANGER }
+            val warn = sorted.count { it.level == Level.WARN }
+            notes.add(
+                0,
+                when {
+                    danger > 0 -> Finding(Level.DANGER, "카메라일 가능성이 높은 기기 ${danger}대", "아래 빨간 카드의 IP를 확인하세요. 숙소 공용 CCTV(복도·로비)일 수도 있지만, 객실 안 기기라면 즉시 숙소와 경찰(112)에 알리세요.")
+                    warn > 0 -> Finding(Level.WARN, "카메라로 의심되는 기기 ${warn}대", "영상 관련 포트나 흔적이 있어요. 정체가 확실하지 않으니 렌즈 탭으로 객실을 꼭 훑어보세요.")
+                    else -> Finding(Level.OK, "같은 와이파이에서 카메라로 보이는 기기 없음", "기기 ${sorted.size}대를 확인했어요.")
+                },
+            )
+            if (alive.size <= 1 && disc.isEmpty()) {
+                notes += Finding(Level.INFO, "투숙객 기기끼리 막힌 망(AP 격리)일 수 있어요", "보안상 좋은 설정이지만, 이 경우 같은 망 카메라도 안 보여요.")
+            }
+            notes += Finding(Level.INFO, "이 검사로 못 찾는 몰카도 있어요", "LTE 유심형이거나 별도 공유기·SD카드 녹화형은 숙소 와이파이에 안 붙어요. 와이파이 탭(주변 핫스팟)과 렌즈 탭도 함께 쓰세요.")
+            NetReport(subnet, sorted, notes)
+        } finally {
+            try { lock.release() } catch (_: Exception) {}
+        }
+    }
+
+    /** 1 = 열림, 0 = 닫힘(기기는 있음), -1 = 응답 없음 */
+    private fun tcpProbe(net: Network, ip: String, port: Int, timeout: Int): Int {
+        val s = Socket()
+        return try {
+            net.bindSocket(s)
+            s.connect(InetSocketAddress(ip, port), timeout)
+            1
+        } catch (e: ConnectException) {
+            if (e.message?.contains("refused", ignoreCase = true) == true) 0 else -1
+        } catch (_: Exception) {
+            -1
+        } finally {
+            try { s.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun connect(net: Network, ip: String, port: Int): Socket {
+        val s = Socket()
+        net.bindSocket(s)
+        s.connect(InetSocketAddress(ip, port), 900)
+        s.soTimeout = 1500
+        return s
+    }
+
+    private fun rtspProbe(net: Network, ip: String, port: Int): String? = try {
+        connect(net, ip, port).use { s ->
+            s.getOutputStream().write("OPTIONS rtsp://$ip:$port/ RTSP/1.0\r\nCSeq: 1\r\nUser-Agent: RoomGuard\r\n\r\n".toByteArray())
+            val txt = String(readUpTo(s.getInputStream(), 2048, stopAtHeaderEnd = true), Charsets.ISO_8859_1)
+            if (!txt.startsWith("RTSP/")) null
+            else Regex("(?im)^server:\\s*(.+)$").find(txt)?.groupValues?.get(1)?.trim().orEmpty()
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    private class HttpInfo(val server: String, val title: String, val high: List<String>, val medium: List<String>)
+
+    private fun httpProbe(net: Network, ip: String, port: Int): HttpInfo? = try {
+        connect(net, ip, port).use { s ->
+            s.getOutputStream().write("GET / HTTP/1.0\r\nHost: $ip\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n".toByteArray())
+            val txt = String(readUpTo(s.getInputStream(), 8192), Charsets.ISO_8859_1)
+            if (!txt.startsWith("HTTP/")) null
+            else {
+                val server = Regex("(?im)^server:\\s*(.+)$").find(txt)?.groupValues?.get(1)?.trim().orEmpty()
+                val realm = Regex("(?i)realm=\"([^\"]*)\"").find(txt)?.groupValues?.get(1).orEmpty()
+                val title = Regex("(?is)<title>(.*?)</title>").find(txt)?.groupValues?.get(1)?.trim()?.take(60) ?: realm
+                val lower = txt.lowercase()
+                HttpInfo(server, title, Signatures.HTTP_HIGH.filter { lower.contains(it) }, Signatures.HTTP_MED.filter { lower.contains(it) })
+            }
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun analyzeHost(net: Network, ip: String, ports: List<Int>, disc: DiscInfo?, isGw: Boolean): HostResult {
+        var score = 0
+        var title = ""
+        val ev = mutableListOf<String>()
+        if (isGw) ev += "이 망의 공유기(게이트웨이)"
+        disc?.let { synchronized(it) { score += it.score; ev += it.evidence; title = it.name } }
+
+        for (p in ports) when (p) {
+            554, 8554, 7070, 6667 -> {
+                val banner = rtspProbe(net, ip, p)
+                if (banner != null) {
+                    score += 6
+                    ev += "RTSP 영상 스트리밍 서버($p) 응답" + (if (banner.isNotBlank()) " · $banner" else "")
+                } else if (p == 554 || p == 8554) {
+                    score += 3; ev += "RTSP 포트 $p 열림"
+                }
+            }
+            37777 -> { score += 4; ev += "다후아(Dahua) 전용 포트 37777" }
+            34567, 34599 -> { score += 4; ev += "중국산 DVR(XMEye) 포트 $p" }
+            8000 -> { score += 2; ev += "하이크비전 SDK 포트 8000 가능성" }
+            8200 -> { score += 2; ev += "하이크비전 보조 포트 8200" }
+            9527 -> { score += 2; ev += "중국산 카메라 디버그 포트 9527" }
+            9000 -> { score += 1; ev += "카메라 전용 포트 9000 가능성(리오링크 등)" }
+            1935 -> { score += 1; ev += "RTMP 방송 포트 1935" }
+        }
+        var httpHit = false
+        for (p in ports.filter { it == 80 || it == 8080 || it == 8899 || it == 8000 || it == 8200 || it == 5000 }) {
+            val h = httpProbe(net, ip, p) ?: continue
+            if (title.isBlank() && h.title.isNotBlank()) title = h.title
+            if (h.high.isNotEmpty() && !httpHit) {
+                httpHit = true
+                score += 5; ev += "웹페이지($p)에 카메라 흔적: ${h.high.take(3).joinToString()}"
+            } else if (h.medium.isNotEmpty() && !httpHit) {
+                score += 1; ev += "웹페이지($p)에 영상 관련 단어: ${h.medium.take(3).joinToString()}"
+            }
+            if (h.server.isNotBlank()) ev += "웹서버: ${h.server.take(40)}"
+        }
+        if (ev.isEmpty()) ev += "열린 포트: ${ports.joinToString()}"
+        return HostResult(ip, ports, ev.distinct(), score, isGw, title.ifBlank { if (isGw) "공유기" else "" })
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 4) 블루투스 — 추적기·카메라 (AirGuard 규칙)
+// ═════════════════════════════════════════════════════════════════════════════
+
+fun classifyBle(r: BleScanResult): Triple<String, Level, String> {
+    val rec = r.scanRecord ?: return Triple("알 수 없는 기기", Level.INFO, "")
+    val sd = rec.serviceData ?: emptyMap()
+    val su = rec.serviceUuids ?: emptyList()
+    fun has(u: ParcelUuid) = sd.containsKey(u) || su.contains(u)
+
+    rec.getManufacturerSpecificData(0x004C)?.let { m ->
+        if (m.size >= 3 && m[0] == 0x12.toByte()) {
+            // 애플 오프라인 찾기 패킷: 상태 바이트 4~5비트 = 기기 종류, 길이 0x19 = 주인과 오래 떨어짐
+            val type = (m[2].toInt() and 0x30) shr 4
+            val separated = m[1] == 0x19.toByte()
+            return when (type) {
+                1 -> if (separated) Triple("AirTag", Level.DANGER, "주인 폰과 떨어진 채 신호를 내는 에어태그 — 누가 숨겨둔 추적기일 수 있어요")
+                else Triple("AirTag", Level.WARN, "주인 폰 근처에 있는 에어태그 (다른 사람 소지품일 수도)")
+                2 -> if (separated) Triple("Find My 추적기", Level.DANGER, "주인과 떨어진 애플 Find My 호환 추적기(서드파티)")
+                else Triple("Find My 추적기", Level.WARN, "애플 Find My 호환 추적기(서드파티)")
+                3 -> Triple("AirPods", Level.INFO, "애플 이어폰")
+                else -> Triple("애플 기기", Level.INFO, if (separated) "주인과 떨어진 애플 기기(분실 모드)" else "아이폰·맥 등")
+            }
+        }
+        if (m.isNotEmpty() && m[0] == 0x07.toByte()) return Triple("AirPods/Beats", Level.INFO, "애플 이어폰")
+        return Triple("애플 기기", Level.INFO, "아이폰·애플워치 등")
+    }
+
+    if (has(Signatures.UUID_SAMSUNG_TAG)) {
+        val d = sd[Signatures.UUID_SAMSUNG_TAG]
+        val state = if (d != null && d.isNotEmpty()) {
+            val b = d[0].toInt()
+            val b5 = (b shr 2) and 1
+            val b6 = (b shr 1) and 1
+            val b7 = b and 1
+            when {
+                b5 == 0 && b6 == 1 && b7 == 1 -> "주인과 오래 떨어짐"
+                b5 == 0 && b6 == 1 && b7 == 0 -> "주인과 떨어짐"
+                b5 == 0 && b6 == 0 && b7 == 1 -> "방금 떨어짐"
+                else -> "주인 폰과 연결됨"
+            }
+        } else "상태 모름"
+        val lvl = if (state.contains("떨어짐")) Level.DANGER else Level.WARN
+        return Triple("갤럭시 SmartTag", lvl, "삼성 추적기 · $state")
+    }
+    sd[Signatures.UUID_GOOGLE_FMDN]?.let { d ->
+        if (d.isNotEmpty() && (d[0].toInt() and 0xFE) == 0x40) {
+            val off = (d[0].toInt() and 1) == 1
+            return if (off) Triple("구글 Find Hub 추적기", Level.DANGER, "주인과 떨어진 구글 네트워크 태그")
+            else Triple("구글 Find Hub 기기", Level.WARN, "구글 내 기기 찾기 네트워크 태그·기기")
+        }
+    }
+    if (has(Signatures.UUID_TILE) || has(Signatures.UUID_TILE2)) return Triple("Tile 추적기", Level.WARN, "분실방지 태그")
+    if (has(Signatures.UUID_CHIPOLO)) return Triple("Chipolo 추적기", Level.WARN, "분실방지 태그")
+    if (has(Signatures.UUID_PEBBLEBEE)) return Triple("Pebblebee 추적기", Level.WARN, "분실방지 태그")
+    if (has(Signatures.UUID_SAMSUNG_FMM)) return Triple("삼성 기기", Level.INFO, "갤럭시 폰·워치·버즈 등")
+
+    val name = rec.deviceName.orEmpty()
+    if (Signatures.BLE_CAM_NAME.containsMatchIn(name)) return Triple("카메라 의심 이름", Level.WARN, "이름에 카메라 관련 단어가 있어요")
+    return Triple(if (name.isBlank()) "이름 없는 기기" else "일반 기기", Level.INFO, "")
+}
+
+fun proximity(rssi: Int): String = when {
+    rssi >= -55 -> "매우 가까움(~1m)"
+    rssi >= -70 -> "가까움(같은 방)"
+    rssi >= -85 -> "조금 떨어짐"
+    else -> "멀리"
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// UI
+// ═════════════════════════════════════════════════════════════════════════════
+
+private val BgCard = Color(0xFF18212D)
+private val SubText = Color(0xFFAAB6C5)
+
+val LocalRequestPerms = staticCompositionLocalOf<() -> Unit> { {} }
+
+@Composable
+fun RoomGuardTheme(content: @Composable () -> Unit) {
+    MaterialTheme(
+        colorScheme = darkColorScheme(
+            primary = Color(0xFF3DDC97),
+            onPrimary = Color(0xFF05241A),
+            background = Color(0xFF0E141C),
+            surface = Color(0xFF0E141C),
+            surfaceContainer = Color(0xFF141C26),
+            onBackground = Color(0xFFE8EDF3),
+            onSurface = Color(0xFFE8EDF3),
+        ),
+        content = content,
+    )
+}
+
+@Composable
+fun App() {
+    val ctx = LocalContext.current
+    val vm: RoomGuardViewModel = viewModel()
+    var permTick by remember { mutableIntStateOf(0) }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { permTick++ }
+    val request = { launcher.launch(requiredPermissions()) }
+    LaunchedEffect(Unit) {
+        if (requiredPermissions().any { !ctx.hasPerm(it) }) launcher.launch(requiredPermissions())
+    }
+    var tab by rememberSaveable { mutableIntStateOf(0) }
+    val tabs = listOf("📷" to "렌즈", "📶" to "와이파이", "🔍" to "기기", "🔵" to "블루투스", "✅" to "점검")
+
+    CompositionLocalProvider(LocalRequestPerms provides request) {
+        Scaffold(
+            bottomBar = {
+                NavigationBar {
+                    tabs.forEachIndexed { i, (icon, label) ->
+                        NavigationBarItem(
+                            selected = tab == i,
+                            onClick = { tab = i },
+                            icon = { Text(icon, fontSize = 20.sp) },
+                            label = { Text(label, fontSize = 12.sp) },
+                        )
+                    }
+                }
+            },
+        ) { pad ->
+            Box(Modifier.padding(pad).fillMaxSize()) {
+                key(permTick) {
+                    when (tab) {
+                        0 -> LensScreen()
+                        1 -> WifiScreen(vm)
+                        2 -> NetworkScreen(vm)
+                        3 -> BleScreen(vm)
+                        else -> ChecklistScreen(vm)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── 공통 컴포넌트 ──────────────────────────────────────────────────────────
+
+@Composable
+fun Header(title: String, sub: String) {
+    Column(Modifier.padding(top = 12.dp, bottom = 10.dp)) {
+        Text(title, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+        Text(sub, fontSize = 14.sp, color = SubText, modifier = Modifier.padding(top = 4.dp), lineHeight = 20.sp)
+    }
+}
+
+@Composable
+fun LevelChip(level: Level) {
+    Text(
+        level.label(),
+        color = Color(0xFF0B1118),
+        fontSize = 11.sp,
+        fontWeight = FontWeight.Bold,
+        modifier = Modifier.background(level.color(), RoundedCornerShape(6.dp)).padding(horizontal = 6.dp, vertical = 2.dp),
+    )
+}
+
+@Composable
+fun FindingCard(f: Finding) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = BgCard),
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+    ) {
+        Row(Modifier.padding(12.dp).height(IntrinsicSize.Min)) {
+            Box(Modifier.width(4.dp).fillMaxHeight().background(f.level.color(), RoundedCornerShape(2.dp)))
+            Spacer(Modifier.width(10.dp))
+            Column {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    LevelChip(f.level)
+                    Spacer(Modifier.width(8.dp))
+                    Text(f.title, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                }
+                if (f.detail.isNotBlank()) {
+                    Text(f.detail, fontSize = 13.sp, color = SubText, lineHeight = 19.sp, modifier = Modifier.padding(top = 6.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun PermissionNeeded(what: String) {
+    val ctx = LocalContext.current
+    val request = LocalRequestPerms.current
+    Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center) {
+        Text("$what 권한이 필요해요", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        Text("권한을 허용해야 이 검사를 할 수 있어요. 한 번 거절했다면 설정에서 직접 켜 주세요.", color = SubText, modifier = Modifier.padding(vertical = 10.dp))
+        Button(onClick = request, modifier = Modifier.fillMaxWidth()) { Text("권한 허용") }
+        OutlinedButton(
+            onClick = {
+                ctx.startActivity(
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", ctx.packageName, null))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+            },
+            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+        ) { Text("앱 설정 열기") }
+    }
+}
+
+@Composable
+fun ModeButton(text: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    if (selected) Button(onClick = onClick, modifier = modifier, contentPadding = PaddingValues(8.dp)) { Text(text, fontSize = 13.sp) }
+    else OutlinedButton(onClick = onClick, modifier = modifier, contentPadding = PaddingValues(8.dp)) { Text(text, fontSize = 13.sp) }
+}
+
+// ── 1) 렌즈 화면 ─────────────────────────────────────────────────────────
+
+@Composable
+fun LensScreen() {
+    val ctx = LocalContext.current
+    if (!ctx.hasPerm(Manifest.permission.CAMERA)) { PermissionNeeded("카메라"); return }
+
+    val owner = LocalLifecycleOwner.current
+    val view = LocalView.current
+    var irMode by rememberSaveable { mutableStateOf(false) }
+    val phase = remember { TorchPhase() }
+    val motion = remember { MotionGate() }
+    var frame by remember { mutableStateOf(LensFrame(emptyList(), 0.75f, "카메라 준비 중…")) }
+    var camera by remember { mutableStateOf<Camera?>(null) }
+    val suspects = remember { mutableStateListOf<Int>() }
+    val previewView = remember {
+        PreviewView(ctx).apply {
+            scaleType = PreviewView.ScaleType.FIT_CENTER
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+        }
+    }
+    val executor = remember { Executors.newSingleThreadExecutor() }
+    val tone = remember { try { ToneGenerator(AudioManager.STREAM_NOTIFICATION, 80) } catch (_: Exception) { null } }
+
+    // 가장 먼저 선언 → 가장 나중에 정리됨 (카메라 해제 후 executor 종료)
+    DisposableEffect(Unit) {
+        view.keepScreenOn = true
+        val sm = ctx.getSystemService(SensorManager::class.java)
+        sm?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let { sm.registerListener(motion, it, SensorManager.SENSOR_DELAY_GAME) }
+        onDispose {
+            view.keepScreenOn = false
+            sm?.unregisterListener(motion)
+            tone?.release()
+            executor.shutdown()
+        }
+    }
+
+    DisposableEffect(irMode) {
+        val future = ProcessCameraProvider.getInstance(ctx)
+        var provider: ProcessCameraProvider? = null
+        var analysis: ImageAnalysis? = null
+        var disposed = false
+        suspects.clear()
+        val main = ContextCompat.getMainExecutor(ctx)
+        future.addListener({
+            if (disposed) return@addListener
+            val p = future.get()
+            provider = p
+            val selector = if (irMode) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
+            val ratio43 = ResolutionSelector.Builder()
+                .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                .build()
+            val preview = Preview.Builder().setResolutionSelector(ratio43).build()
+            preview.setSurfaceProvider(previewView.surfaceProvider)
+            val small = ResolutionSelector.Builder()
+                .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                .setResolutionStrategy(ResolutionStrategy(Size(640, 480), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER))
+                .build()
+            val a = ImageAnalysis.Builder()
+                .setResolutionSelector(small)
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .build()
+            a.setAnalyzer(executor, LensAnalyzer(phase, motion, irMode, irMode) { f ->
+                main.execute {
+                    if (disposed) return@execute
+                    frame = f
+                    val fresh = f.spots.filter { it.state == SpotState.SUSPECT && it.id !in suspects }.map { it.id }
+                    if (fresh.isNotEmpty()) {
+                        suspects.addAll(fresh)
+                        try { tone?.startTone(ToneGenerator.TONE_PROP_BEEP2, 250) } catch (_: Exception) {}
+                        vibrate(ctx)
+                    }
+                }
+            })
+            analysis = a
+            try {
+                p.unbindAll()
+                camera = p.bindToLifecycle(owner, selector, preview, a)
+            } catch (e: Exception) {
+                frame = frame.copy(status = "카메라를 열 수 없어요: ${e.message}")
+            }
+        }, main)
+        onDispose {
+            disposed = true
+            try { camera?.cameraControl?.enableTorch(false) } catch (_: Exception) {}
+            analysis?.clearAnalyzer()
+            provider?.unbindAll()
+            camera = null
+        }
+    }
+
+    // 노출 낮추기(반사점만 도드라지게) + 플래시 깜빡임
+    LaunchedEffect(camera, irMode) {
+        val cam = camera ?: return@LaunchedEffect
+        val es = cam.cameraInfo.exposureState
+        if (es.isExposureCompensationSupported) {
+            val idx = if (irMode) 0 else (es.exposureCompensationRange.lower * 2) / 3
+            try { cam.cameraControl.setExposureCompensationIndex(idx) } catch (_: Exception) {}
+        }
+        if (irMode || !cam.cameraInfo.hasFlashUnit()) {
+            phase.cycling = false
+            return@LaunchedEffect
+        }
+        phase.cycling = true
+        try {
+            while (isActive) {
+                phase.on = true; phase.changedAt = SystemClock.elapsedRealtime()
+                cam.cameraControl.enableTorch(true)
+                delay(1100)
+                phase.on = false; phase.changedAt = SystemClock.elapsedRealtime()
+                cam.cameraControl.enableTorch(false)
+                delay(550)
+            }
+        } finally {
+            phase.cycling = false
+        }
+    }
+
+    val suspectNow = frame.spots.count { it.state == SpotState.SUSPECT }
+    val checking = frame.spots.count { it.state == SpotState.CHECKING }
+    val lights = frame.spots.count { it.state == SpotState.LIGHT }
+
+    Column(Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
+        Row(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+            ModeButton("렌즈 반사 (후면+플래시)", !irMode, Modifier.weight(1f)) { irMode = false }
+            Spacer(Modifier.width(8.dp))
+            ModeButton("적외선 (전면, 불 끄고)", irMode, Modifier.weight(1f)) { irMode = true }
+        }
+        Box(
+            Modifier.fillMaxWidth().weight(1f).clip(RoundedCornerShape(16.dp)).background(Color.Black),
+        ) {
+            AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
+            Canvas(Modifier.fillMaxSize()) { drawSpots(frame) }
+            Text(
+                frame.status,
+                color = Color.White,
+                fontSize = 13.sp,
+                modifier = Modifier.align(Alignment.TopCenter).padding(8.dp)
+                    .background(Color(0xAA000000), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+            )
+            if (suspectNow > 0) {
+                Text(
+                    "⚠ 렌즈 의심 반사 ${suspectNow}개 — 빨간 원 위치를 직접 확인하세요",
+                    color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp,
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(10.dp)
+                        .background(Color(0xDDB3261E), RoundedCornerShape(10.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                )
+            }
+        }
+        Row(Modifier.fillMaxWidth().padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("🔴 의심 $suspectNow   🟡 확인 중 $checking   ⚪ 광원 $lights", fontSize = 14.sp, modifier = Modifier.weight(1f))
+            Text(
+                "기록 ${suspects.size}건 ↺",
+                fontSize = 13.sp, color = SubText,
+                modifier = Modifier.clickable { suspects.clear() }.padding(6.dp),
+            )
+        }
+        Text(
+            if (irMode) "방 불을 모두 끄고 전면 카메라로 천천히 둘러보세요. 적외선 LED는 화면에 보라색·흰색 점으로 보여요. 계속 빛나는 점은 대기전력 LED일 수도 있으니 직접 확인하세요."
+            else "가능하면 불을 끄고, 폰을 가슴 높이에서 천천히 돌리며 비추세요. 플래시를 껐다 켰다 하며 '켤 때만 반짝이는 점'만 빨간 원으로 표시해요. 거울·금속 나사·유리 반사도 걸릴 수 있으니 빨간 원 위치를 가까이 가서 확인하세요.",
+            fontSize = 12.sp, color = SubText, lineHeight = 17.sp,
+            modifier = Modifier.padding(top = 2.dp, bottom = 8.dp),
+        )
+    }
+}
+
+fun DrawScope.drawSpots(f: LensFrame) {
+    val vw = size.width
+    val vh = size.height
+    val a = f.aspect
+    val cw: Float
+    val ch: Float
+    if (vw / vh > a) { ch = vh; cw = vh * a } else { cw = vw; ch = vw / a }
+    val ox = (vw - cw) / 2f
+    val oy = (vh - ch) / 2f
+    for (s in f.spots) {
+        val c = Offset(ox + s.u * cw, oy + s.v * ch)
+        val rad = max(22f, s.r * cw * 2.5f)
+        when (s.state) {
+            SpotState.SUSPECT -> {
+                drawCircle(Color(0x55FF3B3B), rad, c)
+                drawCircle(Color(0xFFFF3B3B), rad, c, style = Stroke(width = if (s.strong) 9f else 6f))
+            }
+            SpotState.CHECKING -> drawCircle(Color(0xFFFFC857), rad, c, style = Stroke(width = 3f))
+            SpotState.LIGHT -> drawCircle(
+                Color(0x99FFFFFF), rad * 0.7f, c,
+                style = Stroke(width = 2f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 8f))),
+            )
+        }
+    }
+}
+
+// ── 2) 와이파이 화면 ──────────────────────────────────────────────────────
+
+@Composable
+fun WifiScreen(vm: RoomGuardViewModel) {
+    val ctx = LocalContext.current
+    if (!ctx.hasPerm(Manifest.permission.ACCESS_FINE_LOCATION)) { PermissionNeeded("위치(와이파이 목록 확인용)"); return }
+    val r = vm.wifiReport
+    LazyColumn(Modifier.fillMaxSize().padding(horizontal = 14.dp)) {
+        item { Column {
+            Header("와이파이 보안 검사", "연결한 와이파이가 안전한지, 통신이 변조되는지, 주변에 카메라가 띄운 와이파이가 있는지 확인해요.")
+            Button(onClick = { vm.runWifiCheck() }, enabled = !vm.wifiBusy, modifier = Modifier.fillMaxWidth()) {
+                Text(if (vm.wifiBusy) "검사 중… (약 10초)" else if (r == null) "검사 시작" else "다시 검사")
+            }
+            if (vm.wifiBusy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(vertical = 8.dp))
+        } }
+        if (r != null) {
+            item {
+                Text(
+                    "연결: ${r.ssid ?: "-"}  ·  ${r.security ?: "보안 방식 확인 불가"}",
+                    fontSize = 14.sp, color = SubText, modifier = Modifier.padding(vertical = 10.dp),
+                )
+            }
+            items(r.findings) { FindingCard(it) }
+            item { Text("주변 와이파이 ${r.nearby.size}개", fontWeight = FontWeight.Bold, fontSize = 16.sp, modifier = Modifier.padding(top = 16.dp, bottom = 6.dp)) }
+            items(r.nearby) { ap ->
+                Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(ap.ssid, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                        Text(
+                            "${ap.security} · ${ap.rssi}dBm · ${if (ap.freq > 4900) "5GHz" else "2.4GHz"}" + (if (ap.note.isNotBlank()) "\n${ap.note}" else ""),
+                            fontSize = 12.sp, color = SubText,
+                        )
+                    }
+                    if (ap.flag != Level.OK) LevelChip(ap.flag)
+                }
+                HorizontalDivider(color = Color(0xFF223040))
+            }
+        }
+        item { Spacer(Modifier.height(16.dp)) }
+    }
+}
+
+// ── 3) 기기 화면 ─────────────────────────────────────────────────────────
+
+@Composable
+fun NetworkScreen(vm: RoomGuardViewModel) {
+    val r = vm.netReport
+    LazyColumn(Modifier.fillMaxSize().padding(horizontal = 14.dp)) {
+        item { Column {
+            Header("같은 와이파이 기기 검사", "숙소 와이파이에 붙어 있는 IP 카메라를 찾아요. 카메라 전용 포트, 영상 스트리밍(RTSP) 응답, 카메라 웹페이지, ONVIF·UPnP·mDNS 신호를 확인해요.")
+            Button(onClick = { vm.runNetScan() }, enabled = !vm.netBusy, modifier = Modifier.fillMaxWidth()) {
+                Text(if (vm.netBusy) "검사 중…" else if (r == null) "검사 시작 (약 20초)" else "다시 검사")
+            }
+            if (vm.netBusy) {
+                LinearProgressIndicator(progress = { vm.netProgress }, modifier = Modifier.fillMaxWidth().padding(top = 10.dp))
+                Text(vm.netStage, fontSize = 12.sp, color = SubText, modifier = Modifier.padding(top = 4.dp))
+            }
+        } }
+        if (r != null) {
+            if (r.subnet.isNotBlank()) item { Text("검사 범위: ${r.subnet}", fontSize = 13.sp, color = SubText, modifier = Modifier.padding(vertical = 8.dp)) }
+            items(r.notes) { FindingCard(it) }
+            if (r.hosts.isNotEmpty()) item { Text("발견한 기기 ${r.hosts.size}대", fontWeight = FontWeight.Bold, fontSize = 16.sp, modifier = Modifier.padding(top = 14.dp, bottom = 4.dp)) }
+            items(r.hosts) { h ->
+                Card(colors = CardDefaults.cardColors(containerColor = BgCard), modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                    Column(Modifier.padding(12.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            LevelChip(h.level)
+                            Spacer(Modifier.width(8.dp))
+                            Text(h.ip, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                            if (h.title.isNotBlank()) Text("  ${h.title}", fontSize = 13.sp, color = SubText, maxLines = 1)
+                        }
+                        h.evidence.forEach { Text("• $it", fontSize = 13.sp, color = SubText, lineHeight = 18.sp, modifier = Modifier.padding(top = 4.dp)) }
+                        if (h.ports.isNotEmpty()) Text("열린 포트: ${h.ports.joinToString()}", fontSize = 12.sp, color = Color(0xFF7F8EA3), modifier = Modifier.padding(top = 6.dp))
+                    }
+                }
+            }
+        }
+        item { Spacer(Modifier.height(16.dp)) }
+    }
+}
+
+// ── 4) 블루투스 화면 ──────────────────────────────────────────────────────
+
+@Composable
+fun BleScreen(vm: RoomGuardViewModel) {
+    val ctx = LocalContext.current
+    val perm = if (Build.VERSION.SDK_INT >= 31) Manifest.permission.BLUETOOTH_SCAN else Manifest.permission.ACCESS_FINE_LOCATION
+    if (!ctx.hasPerm(perm)) { PermissionNeeded("주변 기기(블루투스)"); return }
+    val list = vm.bleDevices
+    val trackers = list.filter { it.level >= Level.WARN }
+    LazyColumn(Modifier.fillMaxSize().padding(horizontal = 14.dp)) {
+        item { Column {
+            Header("블루투스 검사", "에어태그·갤럭시 스마트태그 같은 추적기와, 이름이 카메라처럼 보이는 블루투스 기기를 찾아요.")
+            Button(onClick = { vm.runBleScan() }, enabled = !vm.bleBusy, modifier = Modifier.fillMaxWidth()) {
+                Text(if (vm.bleBusy) "스캔 중…" else "20초 스캔")
+            }
+            if (vm.bleBusy) LinearProgressIndicator(progress = { vm.bleProgress }, modifier = Modifier.fillMaxWidth().padding(top = 10.dp))
+            vm.bleError?.let { FindingCard(Finding(Level.WARN, it)) }
+            if (vm.bleDone || list.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                FindingCard(
+                    if (trackers.isEmpty()) Finding(Level.OK, "추적기·카메라 의심 기기 없음", "블루투스 기기 ${list.size}개를 확인했어요.")
+                    else Finding(
+                        trackers.maxOf { it.level }, "주의할 기기 ${trackers.size}개",
+                        "신호(dBm)가 -55보다 세면 1m 안에 있어요. 폰을 들고 다니며 숫자가 가장 커지는 곳을 찾아보세요. 동행이나 옆방 투숙객 물건일 수도 있어요.",
+                    ),
+                )
+            }
+        } }
+        items(list) { d ->
+            Row(Modifier.fillMaxWidth().padding(vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(d.name.ifBlank { d.kind }, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    Text(
+                        "${d.kind} · ${d.rssi}dBm · ${proximity(d.rssi)}" + (if (d.note.isNotBlank()) "\n${d.note}" else ""),
+                        fontSize = 12.sp, color = SubText, lineHeight = 17.sp,
+                    )
+                }
+                LevelChip(d.level)
+            }
+            HorizontalDivider(color = Color(0xFF223040))
+        }
+        item { Spacer(Modifier.height(16.dp)) }
+    }
+}
+
+// ── 5) 점검 화면 ─────────────────────────────────────────────────────────
+
+val CHECKLIST = listOf(
+    "천장 화재감지기·스프링클러 모양 물건 (침대·욕실 방향으로 구멍이 있는지)",
+    "벽시계·탁상시계·알람시계 앞면의 작은 검은 점",
+    "USB 충전기·멀티탭·콘센트 (구멍이 하나 더 있거나 안 쓰는데 꽂혀 있는 것)",
+    "TV·셋톱박스·공유기·스피커 앞면의 1~3mm 구멍",
+    "거울: 손톱 끝을 대 봤을 때 비친 손톱과 틈이 없으면 반투명 거울 의심",
+    "액자·인형·화분·휴지 케이스·옷걸이·후크",
+    "에어컨·환풍기 그릴, 조명 틈새, 천장 몰딩",
+    "욕실: 수건걸이·샤워기 거치대·드라이기 거치대·배수구 주변",
+    "침대와 샤워 공간을 정면으로 향한 물건 전부",
+    "어울리지 않게 전선이 연결된 물건, 뜨거운 장식품",
+)
+
+@Composable
+fun ChecklistScreen(vm: RoomGuardViewModel) {
+    LazyColumn(Modifier.fillMaxSize().padding(horizontal = 14.dp)) {
+        item { Column {
+            Header("직접 점검", "앱 탐지는 보조 수단이에요. 몰카는 주로 아래 물건에 숨기니 렌즈 탭을 켜고 하나씩 확인하세요.")
+            MagnetCard()
+            Text("체크리스트", fontWeight = FontWeight.Bold, fontSize = 16.sp, modifier = Modifier.padding(top = 16.dp, bottom = 4.dp))
+        } }
+        items(CHECKLIST.size) { i ->
+            Row(
+                Modifier.fillMaxWidth().clickable { vm.checks[i] = !(vm.checks[i] ?: false) }.padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Checkbox(checked = vm.checks[i] ?: false, onCheckedChange = { vm.checks[i] = it })
+                Text(CHECKLIST[i], fontSize = 14.sp, lineHeight = 20.sp)
+            }
+        }
+        item { Column {
+            Spacer(Modifier.height(8.dp))
+            FindingCard(
+                Finding(
+                    Level.DANGER, "의심 물건을 찾았다면",
+                    "만지거나 떼지 말고 사진과 영상으로 위치를 남기세요. 그다음 숙소에 알리고 경찰(112)에 신고하세요. 지문·저장장치가 증거가 돼요.",
+                ),
+            )
+            Spacer(Modifier.height(16.dp))
+        } }
+    }
+}
+
+@Composable
+fun MagnetCard() {
+    val ctx = LocalContext.current
+    var mag by remember { mutableFloatStateOf(0f) }
+    var base by remember { mutableStateOf<Float?>(null) }
+    var available by remember { mutableStateOf(true) }
+    DisposableEffect(Unit) {
+        val sm = ctx.getSystemService(SensorManager::class.java)
+        val s = sm?.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD)
+        val l = object : SensorEventListener {
+            override fun onSensorChanged(e: SensorEvent) {
+                val x = e.values[0]; val y = e.values[1]; val z = e.values[2]
+                val m = sqrt(x * x + y * y + z * z)
+                mag = if (mag == 0f) m else mag * 0.8f + m * 0.2f
+            }
+            override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+        }
+        if (s != null) sm.registerListener(l, s, SensorManager.SENSOR_DELAY_UI) else available = false
+        onDispose { sm?.unregisterListener(l) }
+    }
+    val delta = base?.let { abs(mag - it) } ?: 0f
+    val lvl = when {
+        base == null -> Level.INFO
+        delta > 40f -> Level.DANGER
+        delta > 20f -> Level.WARN
+        else -> Level.OK
+    }
+    Card(colors = CardDefaults.cardColors(containerColor = BgCard), modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("자기장 센서", fontWeight = FontWeight.Bold, fontSize = 16.sp, modifier = Modifier.weight(1f))
+                LevelChip(lvl)
+            }
+            if (!available) {
+                Text("이 폰엔 자기장 센서가 없어요.", color = SubText, fontSize = 13.sp)
+            } else {
+                Text("%.0f µT".format(mag), fontSize = 34.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(vertical = 4.dp))
+                Text(
+                    if (base == null) "빈 공간에서 '기준 잡기'를 누른 뒤, 의심 물건 가까이(1~2cm) 폰 윗부분을 대 보세요."
+                    else "기준 대비 변화 %.0f µT — 크게 튀면 전자기기·자석이 안에 있다는 뜻이에요. 충전기·스피커도 반응하니 '전원이 없어야 할 물건'에서 반응할 때 의심하세요.".format(delta),
+                    fontSize = 13.sp, color = SubText, lineHeight = 19.sp,
+                )
+                OutlinedButton(onClick = { base = mag }, modifier = Modifier.padding(top = 8.dp)) { Text(if (base == null) "기준 잡기" else "기준 다시 잡기") }
+            }
+        }
+    }
+}

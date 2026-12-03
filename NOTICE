@@ -1,0 +1,5 @@
+RoomGuard
+This product includes detection data and rules derived from:
+ - privacy-scanner (https://github.com/maluta/privacy-scanner), Apache License 2.0
+ - AirGuard (https://github.com/seemoo-lab/AirGuard), Apache License 2.0, Copyright SEEMOO Lab, TU Darmstadt
+Ideas adapted from LAPD (https://github.com/frizensami/lapd).
