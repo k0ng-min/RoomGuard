@@ -139,4 +139,17 @@ class ScreenshotTest {
     }
 
     @Test fun l_guide() = shot("12_guide") { GuideScreen {} }
+
+    @Test fun m_emf_levels() = shot("13_emf_levels") {
+        ScreenFrame(5) {
+            Column(Modifier.fillMaxSize().padding(18.dp)) {
+                for (lv in listOf(1, 3, 5)) {
+                    GlassCard(Modifier.fillMaxWidth().padding(vertical = 6.dp), glow = if (lv >= 4) EMF_COLORS[lv - 1] else null) {
+                        androidx.compose.material3.Text("LEVEL $lv · ${EMF_NAMES[lv - 1]}", color = EMF_COLORS[lv - 1])
+                        EmfFaces(lv)
+                    }
+                }
+            }
+        }
+    }
 }

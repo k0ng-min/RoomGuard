@@ -85,6 +85,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -2241,7 +2242,19 @@ fun GlassCard(
     val pressed by src.collectIsPressedAsState()
     val sc by animateFloatAsState(if (pressed) 0.98f else 1f, spring(stiffness = Spring.StiffnessMediumLow), label = "card")
     var m = modifier.graphicsLayer { scaleX = sc; scaleY = sc }
-    if (glow != null) m = m.shadow(22.dp, shape, ambientColor = glow, spotColor = glow)
+    // 반투명 유리 위에 elevation 그림자를 쓰면 안쪽에 어두운 사각형이 비쳐서, 바깥 후광을 직접 그린다
+    if (glow != null) m = m.drawBehind {
+        val cr = corner.toPx()
+        for (i in 1..7) {
+            val g = i * 2.5f.dp.toPx()
+            drawRoundRect(
+                glow.copy(alpha = 0.055f * (8 - i) / 7f),
+                topLeft = Offset(-g, -g + 2.dp.toPx()),
+                size = GSize(size.width + g * 2, size.height + g * 2),
+                cornerRadius = CornerRadius(cr + g),
+            )
+        }
+    }
     m = m.clip(shape)
         .background(Brush.verticalGradient(listOf(Color(0x1CFFFFFF), Color(0x08FFFFFF))))
         .drawWithContent {
@@ -3650,8 +3663,8 @@ fun SignalTracker(
                 for (i in 1..4) drawCircle(Color(0x18FFFFFF), maxR * i / 4f, c, style = Stroke(1.5f))
                 if (fresh) drawCircle(col.copy(alpha = 0.5f * (1f - wave)), maxR * wave, c, style = Stroke(3f))
                 val core = maxR * (0.12f + 0.6f * anim)
-                drawCircle(Brush.radialGradient(listOf(col.copy(alpha = 0.55f), Color.Transparent), center = c, radius = core * 1.6f), core * 1.6f, c)
-                drawCircle(col, core * 0.3f, c)
+                drawCircle(Brush.radialGradient(listOf(col.copy(alpha = 0.32f), Color.Transparent), center = c, radius = core * 1.6f), core * 1.6f, c)
+                drawCircle(col.copy(alpha = 0.9f), core, c, style = Stroke(2.5f))
             }
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(
