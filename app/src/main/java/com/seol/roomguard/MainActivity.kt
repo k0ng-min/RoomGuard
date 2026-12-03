@@ -6,6 +6,7 @@ package com.seol.roomguard
  * 룸가드(RoomGuard) — 숙소(호텔·모텔·에어비앤비) 몰카·와이파이·추적기 점검 앱
  *
  * 탭 구성
+ *  0. 홈     : 안전 점수 링 + 원탭 전체 자동 점검 + 벤토 대시보드
  *  1. 렌즈   : 후면 카메라 + 플래시 깜빡임으로 렌즈 역반사(retro-reflection) 자동 탐지 / 전면 카메라 적외선 LED 탐지
  *  2. 와이파이: 연결된 와이파이 보안 수준, 이블 트윈(가짜 AP), DNS·HTTP·HTTPS 변조, 주변 카메라 핫스팟 탐지
  *  3. 기기   : 같은 와이파이에 붙은 IP 카메라 탐지 (포트 스캔 + RTSP/HTTP 지문 + ONVIF·UPnP·mDNS 탐색)
@@ -65,6 +66,37 @@ import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.border
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size as GSize
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
+import kotlin.math.cos
+import kotlin.math.sin
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -152,10 +184,10 @@ enum class Level { OK, INFO, WARN, DANGER }
 data class Finding(val level: Level, val title: String, val detail: String = "")
 
 fun Level.color(): Color = when (this) {
-    Level.OK -> Color(0xFF3DDC97)
-    Level.INFO -> Color(0xFF8AB4F8)
-    Level.WARN -> Color(0xFFFFC857)
-    Level.DANGER -> Color(0xFFFF5C5C)
+    Level.OK -> Color(0xFF3DFFB0)
+    Level.INFO -> Color(0xFF7AA2FF)
+    Level.WARN -> Color(0xFFFFC24D)
+    Level.DANGER -> Color(0xFFFF4D6D)
 }
 
 fun Level.label(): String = when (this) {
@@ -401,6 +433,60 @@ class RoomGuardViewModel(app: Application) : AndroidViewModel(app) {
         private set
 
     val checks = mutableStateMapOf<Int, Boolean>()
+
+    // 렌즈 탭 결과 (홈 대시보드·점수에 반영)
+    var lensUsed by mutableStateOf(false)
+    var lensRecords by mutableIntStateOf(0)
+
+    // ── 원탭 전체 점검: 와이파이·네트워크·블루투스를 동시에 돌린다 ──
+    var fullBusy by mutableStateOf(false)
+        private set
+    var fullDone by mutableStateOf(false)
+        private set
+
+    val fullProgress: Float
+        get() {
+            val w = if (wifiReport != null && !wifiBusy) 1f else if (wifiBusy) 0.5f else 0f
+            val n = if (netBusy) netProgress else if (netReport != null) 1f else 0f
+            val b = if (bleBusy) bleProgress else if (bleDone) 1f else 0f
+            return (w + n + b) / 3f
+        }
+
+    fun runFullScan() {
+        if (fullBusy) return
+        fullBusy = true
+        fullDone = false
+        runWifiCheck()
+        runNetScan()
+        runBleScan()
+        viewModelScope.launch {
+            delay(600)
+            while (wifiBusy || netBusy || bleBusy) delay(300)
+            fullBusy = false
+            fullDone = true
+        }
+    }
+
+    /** 점검한 모듈 결과로 계산한 객실 안전 점수(0~100). 아무것도 안 했으면 null. */
+    val score: Int?
+        get() {
+            val w = wifiReport
+            val n = netReport
+            val ran = w != null || n != null || bleDone || lensUsed
+            if (!ran) return null
+            var penalty = 0
+            w?.findings?.forEach {
+                penalty += when (it.level) { Level.DANGER -> 18; Level.WARN -> 7; else -> 0 }
+            }
+            n?.hosts?.forEach {
+                penalty += when (it.level) { Level.DANGER -> 30; Level.WARN -> 12; else -> 0 }
+            }
+            bleDevices.forEach {
+                penalty += when (it.level) { Level.DANGER -> 30; Level.WARN -> 6; else -> 0 }
+            }
+            penalty += lensRecords * 20
+            return (100 - penalty).coerceIn(0, 100)
+        }
 
     fun runWifiCheck() {
         if (wifiBusy) return
@@ -1386,29 +1472,46 @@ fun proximity(rssi: Int): String = when {
     else -> "멀리"
 }
 
+
 // ═════════════════════════════════════════════════════════════════════════════
-// UI
+// UI — 다크 퍼스트 · 글래스모피즘 2.0 · 오로라 배경 · 네온 HUD
 // ═════════════════════════════════════════════════════════════════════════════
 
-private val BgCard = Color(0xFF18212D)
-private val SubText = Color(0xFFAAB6C5)
+object RG {
+    val Bg = Color(0xFF05070D)
+    val Text = Color(0xFFEAF2FF)
+    val Sub = Color(0xFF8A97B0)
+    val Dim = Color(0xFF55617A)
+    val Cyan = Color(0xFF00E5FF)
+    val Violet = Color(0xFF7C4DFF)
+    val Line = Color(0x1FFFFFFF)
+    val BtnStart = Color(0xFF00B8D4)
+    val BtnEnd = Color(0xFF6A3DFF)
+}
+
+val Mono = FontFamily.Monospace
 
 val LocalRequestPerms = staticCompositionLocalOf<() -> Unit> { {} }
+
+enum class Glyph { HOME, LENS, WIFI, NET, BLE, CHECK }
 
 @Composable
 fun RoomGuardTheme(content: @Composable () -> Unit) {
     MaterialTheme(
         colorScheme = darkColorScheme(
-            primary = Color(0xFF3DDC97),
-            onPrimary = Color(0xFF05241A),
-            background = Color(0xFF0E141C),
-            surface = Color(0xFF0E141C),
-            surfaceContainer = Color(0xFF141C26),
-            onBackground = Color(0xFFE8EDF3),
-            onSurface = Color(0xFFE8EDF3),
+            primary = RG.Cyan,
+            onPrimary = Color(0xFF00141A),
+            secondary = RG.Violet,
+            background = RG.Bg,
+            surface = RG.Bg,
+            surfaceContainer = Color(0xFF0B0F18),
+            onBackground = RG.Text,
+            onSurface = RG.Text,
+            outline = RG.Line,
         ),
-        content = content,
-    )
+    ) {
+        CompositionLocalProvider(LocalContentColor provides RG.Text, content = content)
+    }
 }
 
 @Composable
@@ -1422,76 +1525,308 @@ fun App() {
         if (requiredPermissions().any { !ctx.hasPerm(it) }) launcher.launch(requiredPermissions())
     }
     var tab by rememberSaveable { mutableIntStateOf(0) }
-    val tabs = listOf("📷" to "렌즈", "📶" to "와이파이", "🔍" to "기기", "🔵" to "블루투스", "✅" to "점검")
 
     CompositionLocalProvider(LocalRequestPerms provides request) {
-        Scaffold(
-            bottomBar = {
-                NavigationBar {
-                    tabs.forEachIndexed { i, (icon, label) ->
-                        NavigationBarItem(
-                            selected = tab == i,
-                            onClick = { tab = i },
-                            icon = { Text(icon, fontSize = 20.sp) },
-                            label = { Text(label, fontSize = 12.sp) },
-                        )
+        Box(Modifier.fillMaxSize()) {
+            AuroraBackground()
+            Box(Modifier.fillMaxSize().statusBarsPadding()) {
+                AnimatedContent(
+                    targetState = tab,
+                    transitionSpec = {
+                        (fadeIn(tween(260)) + scaleIn(initialScale = 0.97f, animationSpec = tween(260))) togetherWith fadeOut(tween(160))
+                    },
+                    label = "tab",
+                ) { t ->
+                    key(permTick) {
+                        when (t) {
+                            0 -> HomeScreen(vm) { tab = it }
+                            1 -> LensScreen(vm)
+                            2 -> WifiScreen(vm)
+                            3 -> NetworkScreen(vm)
+                            4 -> BleScreen(vm)
+                            else -> ChecklistScreen(vm)
+                        }
                     }
                 }
+            }
+            FloatingNav(tab, { tab = it }, Modifier.align(Alignment.BottomCenter))
+        }
+    }
+}
+
+// ── 배경 · 공통 컴포넌트 ───────────────────────────────────────────────────
+
+@Composable
+fun AuroraBackground() {
+    val t = rememberInfiniteTransition(label = "aurora")
+    val a by t.animateFloat(0f, 1f, infiniteRepeatable(tween(14000, easing = LinearEasing), RepeatMode.Reverse), label = "a")
+    val b by t.animateFloat(0f, 1f, infiniteRepeatable(tween(19000, easing = LinearEasing), RepeatMode.Reverse), label = "b")
+    Canvas(Modifier.fillMaxSize()) {
+        drawRect(RG.Bg)
+        val w = size.width
+        val h = size.height
+        val c1 = Offset(w * (0.1f + 0.6f * a), h * (0.08f + 0.06f * b))
+        val c2 = Offset(w * (0.9f - 0.5f * b), h * (0.45f + 0.15f * a))
+        val c3 = Offset(w * (0.3f + 0.3f * b), h * 0.95f)
+        drawCircle(Brush.radialGradient(listOf(RG.Cyan.copy(alpha = 0.20f), Color.Transparent), center = c1, radius = w * 0.85f), radius = w * 0.85f, center = c1)
+        drawCircle(Brush.radialGradient(listOf(RG.Violet.copy(alpha = 0.18f), Color.Transparent), center = c2, radius = w * 0.8f), radius = w * 0.8f, center = c2)
+        drawCircle(Brush.radialGradient(listOf(Color(0xFF00FFA3).copy(alpha = 0.07f), Color.Transparent), center = c3, radius = w * 0.7f), radius = w * 0.7f, center = c3)
+        val step = 28.dp.toPx()
+        var x = 0f
+        while (x < w) { drawLine(Color(0x07FFFFFF), Offset(x, 0f), Offset(x, h), 1f); x += step }
+        var y = 0f
+        while (y < h) { drawLine(Color(0x07FFFFFF), Offset(0f, y), Offset(w, y), 1f); y += step }
+    }
+}
+
+@Composable
+fun GlassCard(
+    modifier: Modifier = Modifier,
+    glow: Color? = null,
+    corner: Dp = 24.dp,
+    padding: Dp = 16.dp,
+    onClick: (() -> Unit)? = null,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val shape = RoundedCornerShape(corner)
+    var m = modifier
+    if (glow != null) m = m.shadow(22.dp, shape, ambientColor = glow, spotColor = glow)
+    m = m.clip(shape)
+        .background(Brush.verticalGradient(listOf(Color(0x1CFFFFFF), Color(0x08FFFFFF))))
+        .border(
+            1.dp,
+            Brush.linearGradient(listOf(Color(0x45FFFFFF), Color(0x0AFFFFFF), (glow ?: Color.White).copy(alpha = 0.30f))),
+            shape,
+        )
+    if (onClick != null) m = m.clickable(onClick = onClick)
+    Column(m.padding(padding), content = content)
+}
+
+@Composable
+fun NeonButton(
+    text: String,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    secondary: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val haptic = LocalHapticFeedback.current
+    val shape = RoundedCornerShape(50)
+    val bg = if (secondary) Brush.linearGradient(listOf(Color(0x18FFFFFF), Color(0x0AFFFFFF)))
+    else Brush.linearGradient(listOf(RG.BtnStart, RG.BtnEnd))
+    Box(
+        modifier
+            .height(54.dp)
+            .then(if (!secondary && enabled) Modifier.shadow(20.dp, shape, ambientColor = RG.Cyan, spotColor = RG.Cyan) else Modifier)
+            .clip(shape)
+            .background(bg)
+            .border(1.dp, if (secondary) Color(0x33FFFFFF) else Color(0x66FFFFFF), shape)
+            .alpha(if (enabled) 1f else 0.5f)
+            .clickable(enabled = enabled) {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                onClick()
             },
-        ) { pad ->
-            Box(Modifier.padding(pad).fillMaxSize()) {
-                key(permTick) {
-                    when (tab) {
-                        0 -> LensScreen()
-                        1 -> WifiScreen(vm)
-                        2 -> NetworkScreen(vm)
-                        3 -> BleScreen(vm)
-                        else -> ChecklistScreen(vm)
-                    }
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(text, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp, letterSpacing = 0.3.sp)
+    }
+}
+
+@Composable
+fun NeonProgress(progress: Float?, modifier: Modifier = Modifier) {
+    val t = rememberInfiniteTransition(label = "prog")
+    val x by t.animateFloat(-0.4f, 1.0f, infiniteRepeatable(tween(1200, easing = LinearEasing)), label = "x")
+    val anim by animateFloatAsState(progress ?: 0f, label = "p")
+    Canvas(modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(50))) {
+        val r = CornerRadius(size.height / 2)
+        drawRoundRect(Color(0x1AFFFFFF), cornerRadius = r)
+        val brush = Brush.horizontalGradient(listOf(RG.Cyan, RG.Violet))
+        if (progress == null) {
+            drawRoundRect(brush, topLeft = Offset(size.width * x, 0f), size = GSize(size.width * 0.4f, size.height), cornerRadius = r)
+        } else {
+            drawRoundRect(brush, size = GSize(size.width * anim.coerceIn(0f, 1f), size.height), cornerRadius = r)
+        }
+    }
+}
+
+@Composable
+fun ScreenHeader(kicker: String, title: String, sub: String) {
+    Column(Modifier.padding(top = 14.dp, bottom = 16.dp)) {
+        Text(kicker, fontSize = 11.sp, letterSpacing = 3.sp, color = RG.Cyan, fontFamily = Mono, fontWeight = FontWeight.SemiBold)
+        Text(title, fontSize = 28.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.5).sp, modifier = Modifier.padding(top = 4.dp))
+        Text(sub, fontSize = 14.sp, color = RG.Sub, lineHeight = 20.sp, modifier = Modifier.padding(top = 6.dp))
+    }
+}
+
+@Composable
+fun SectionLabel(text: String, modifier: Modifier = Modifier) {
+    Text(text, fontSize = 11.sp, letterSpacing = 3.sp, color = RG.Dim, fontFamily = Mono, fontWeight = FontWeight.SemiBold, modifier = modifier.padding(top = 18.dp, bottom = 8.dp))
+}
+
+@Composable
+fun LevelChip(level: Level) {
+    val c = level.color()
+    Text(
+        level.label(),
+        color = c,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.Bold,
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .background(c.copy(alpha = 0.14f))
+            .border(1.dp, c.copy(alpha = 0.45f), RoundedCornerShape(50))
+            .padding(horizontal = 9.dp, vertical = 3.dp),
+    )
+}
+
+@Composable
+fun StatusDot(color: Color) {
+    val t = rememberInfiniteTransition(label = "dot")
+    val a by t.animateFloat(0.35f, 1f, infiniteRepeatable(tween(900), RepeatMode.Reverse), label = "a")
+    Canvas(Modifier.size(14.dp)) {
+        drawCircle(color.copy(alpha = 0.28f * a), size.minDimension / 2f)
+        drawCircle(color, size.minDimension / 4.5f)
+    }
+}
+
+@Composable
+fun SignalBars(rssi: Int, color: Color) {
+    val n = when { rssi >= -55 -> 4; rssi >= -67 -> 3; rssi >= -80 -> 2; else -> 1 }
+    Canvas(Modifier.size(width = 22.dp, height = 16.dp)) {
+        val bw = size.width / 4f
+        for (i in 0 until 4) {
+            val bh = size.height * (i + 1) / 4f
+            drawRoundRect(
+                if (i < n) color else Color(0x26FFFFFF),
+                topLeft = Offset(i * bw + bw * 0.15f, size.height - bh),
+                size = GSize(bw * 0.7f, bh),
+                cornerRadius = CornerRadius(2f),
+            )
+        }
+    }
+}
+
+/** 외부 아이콘 라이브러리 없이 직접 그린 라인 아이콘 */
+@Composable
+fun GlyphIcon(g: Glyph, color: Color, size: Dp = 24.dp) {
+    Canvas(Modifier.size(size)) {
+        val s = this.size.minDimension
+        val st = Stroke(width = s * 0.085f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        fun p(x: Float, y: Float) = Offset(x * s, y * s)
+        when (g) {
+            Glyph.HOME -> {
+                val shield = Path().apply {
+                    moveTo(0.5f * s, 0.08f * s); lineTo(0.86f * s, 0.22f * s); lineTo(0.86f * s, 0.5f * s)
+                    cubicTo(0.86f * s, 0.74f * s, 0.68f * s, 0.88f * s, 0.5f * s, 0.94f * s)
+                    cubicTo(0.32f * s, 0.88f * s, 0.14f * s, 0.74f * s, 0.14f * s, 0.5f * s)
+                    lineTo(0.14f * s, 0.22f * s); close()
+                }
+                drawPath(shield, color, style = st)
+                val ck = Path().apply { moveTo(0.34f * s, 0.5f * s); lineTo(0.46f * s, 0.62f * s); lineTo(0.67f * s, 0.4f * s) }
+                drawPath(ck, color, style = st)
+            }
+            Glyph.LENS -> {
+                drawCircle(color, 0.40f * s, center, style = st)
+                drawCircle(color, 0.18f * s, center, style = st)
+                drawCircle(color, 0.05f * s, p(0.42f, 0.42f))
+            }
+            Glyph.WIFI -> {
+                for (i in 0..2) {
+                    val r = (0.18f + i * 0.16f) * s
+                    drawArc(
+                        color = color, startAngle = 225f, sweepAngle = 90f, useCenter = false,
+                        topLeft = Offset(0.5f * s - r, 0.8f * s - r), size = GSize(2 * r, 2 * r), style = st,
+                    )
+                }
+                drawCircle(color, 0.06f * s, p(0.5f, 0.8f))
+            }
+            Glyph.NET -> {
+                val a = p(0.5f, 0.2f); val b = p(0.2f, 0.78f); val c = p(0.8f, 0.78f)
+                drawLine(color, a, b, st.width, cap = StrokeCap.Round)
+                drawLine(color, a, c, st.width, cap = StrokeCap.Round)
+                drawLine(color, b, c, st.width, cap = StrokeCap.Round)
+                listOf(a, b, c).forEach { drawCircle(color, 0.11f * s, it) }
+            }
+            Glyph.BLE -> {
+                val rune = Path().apply {
+                    moveTo(0.3f * s, 0.32f * s); lineTo(0.7f * s, 0.68f * s); lineTo(0.5f * s, 0.88f * s)
+                    lineTo(0.5f * s, 0.12f * s); lineTo(0.7f * s, 0.32f * s); lineTo(0.3f * s, 0.68f * s)
+                }
+                drawPath(rune, color, style = st)
+            }
+            Glyph.CHECK -> {
+                drawRoundRect(color, topLeft = p(0.18f, 0.1f), size = GSize(0.64f * s, 0.8f * s), cornerRadius = CornerRadius(0.12f * s), style = st)
+                for (row in 0..1) {
+                    val y = 0.36f + row * 0.28f
+                    val ck = Path().apply { moveTo(0.3f * s, y * s); lineTo(0.36f * s, (y + 0.06f) * s); lineTo(0.46f * s, (y - 0.06f) * s) }
+                    drawPath(ck, color, style = st)
+                    drawLine(color, p(0.55f, y), p(0.7f, y), st.width, cap = StrokeCap.Round)
                 }
             }
         }
     }
 }
 
-// ── 공통 컴포넌트 ──────────────────────────────────────────────────────────
-
 @Composable
-fun Header(title: String, sub: String) {
-    Column(Modifier.padding(top = 12.dp, bottom = 10.dp)) {
-        Text(title, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-        Text(sub, fontSize = 14.sp, color = SubText, modifier = Modifier.padding(top = 4.dp), lineHeight = 20.sp)
+fun FloatingNav(tab: Int, onTab: (Int) -> Unit, modifier: Modifier = Modifier) {
+    val items = listOf(
+        Glyph.HOME to "홈", Glyph.LENS to "렌즈", Glyph.WIFI to "와이파이",
+        Glyph.NET to "기기", Glyph.BLE to "블루투스", Glyph.CHECK to "점검",
+    )
+    val haptic = LocalHapticFeedback.current
+    val shape = RoundedCornerShape(30.dp)
+    Row(
+        modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(start = 12.dp, end = 12.dp, bottom = 10.dp)
+            .shadow(28.dp, shape, ambientColor = Color.Black, spotColor = Color.Black)
+            .clip(shape)
+            .background(Brush.verticalGradient(listOf(Color(0xEE111827), Color(0xF20A0F18))))
+            .border(1.dp, Brush.linearGradient(listOf(Color(0x40FFFFFF), Color(0x0DFFFFFF))), shape)
+            .padding(6.dp),
+    ) {
+        items.forEachIndexed { i, (g, label) ->
+            val sel = i == tab
+            val k by animateFloatAsState(if (sel) 1f else 0f, tween(250), label = "nav$i")
+            val col = if (sel) RG.Cyan else RG.Sub
+            Column(
+                Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(RG.Cyan.copy(alpha = 0.13f * k))
+                    .clickable {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onTab(i)
+                    }
+                    .padding(vertical = 8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                GlyphIcon(g, col, 22.dp)
+                Text(label, fontSize = 10.sp, color = col, fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal, modifier = Modifier.padding(top = 3.dp))
+            }
+        }
     }
 }
 
 @Composable
-fun LevelChip(level: Level) {
-    Text(
-        level.label(),
-        color = Color(0xFF0B1118),
-        fontSize = 11.sp,
-        fontWeight = FontWeight.Bold,
-        modifier = Modifier.background(level.color(), RoundedCornerShape(6.dp)).padding(horizontal = 6.dp, vertical = 2.dp),
-    )
-}
-
-@Composable
 fun FindingCard(f: Finding) {
-    Card(
-        colors = CardDefaults.cardColors(containerColor = BgCard),
-        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-    ) {
-        Row(Modifier.padding(12.dp).height(IntrinsicSize.Min)) {
-            Box(Modifier.width(4.dp).fillMaxHeight().background(f.level.color(), RoundedCornerShape(2.dp)))
-            Spacer(Modifier.width(10.dp))
+    val c = f.level.color()
+    GlassCard(Modifier.fillMaxWidth().padding(vertical = 5.dp), glow = if (f.level == Level.DANGER) c else null, padding = 14.dp) {
+        Row(Modifier.height(IntrinsicSize.Min)) {
+            Box(
+                Modifier.width(3.dp).fillMaxHeight().clip(RoundedCornerShape(50))
+                    .background(Brush.verticalGradient(listOf(c, c.copy(alpha = 0.2f)))),
+            )
+            Spacer(Modifier.width(12.dp))
             Column {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     LevelChip(f.level)
                     Spacer(Modifier.width(8.dp))
-                    Text(f.title, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                    Text(f.title, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, lineHeight = 20.sp)
                 }
                 if (f.detail.isNotBlank()) {
-                    Text(f.detail, fontSize = 13.sp, color = SubText, lineHeight = 19.sp, modifier = Modifier.padding(top = 6.dp))
+                    Text(f.detail, fontSize = 13.sp, color = RG.Sub, lineHeight = 19.sp, modifier = Modifier.padding(top = 7.dp))
                 }
             }
         }
@@ -1503,31 +1838,277 @@ fun PermissionNeeded(what: String) {
     val ctx = LocalContext.current
     val request = LocalRequestPerms.current
     Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center) {
-        Text("$what 권한이 필요해요", fontSize = 20.sp, fontWeight = FontWeight.Bold)
-        Text("권한을 허용해야 이 검사를 할 수 있어요. 한 번 거절했다면 설정에서 직접 켜 주세요.", color = SubText, modifier = Modifier.padding(vertical = 10.dp))
-        Button(onClick = request, modifier = Modifier.fillMaxWidth()) { Text("권한 허용") }
-        OutlinedButton(
-            onClick = {
+        GlassCard(Modifier.fillMaxWidth(), glow = RG.Violet, padding = 22.dp) {
+            Text("PERMISSION", fontSize = 11.sp, letterSpacing = 3.sp, color = RG.Cyan, fontFamily = Mono)
+            Text("$what 권한이 필요해요", fontSize = 22.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 6.dp))
+            Text("권한을 허용해야 이 검사를 할 수 있어요. 한 번 거절했다면 앱 설정에서 직접 켜 주세요.", color = RG.Sub, lineHeight = 20.sp, modifier = Modifier.padding(vertical = 12.dp))
+            NeonButton("권한 허용", Modifier.fillMaxWidth(), onClick = request)
+            Spacer(Modifier.height(10.dp))
+            NeonButton("앱 설정 열기", Modifier.fillMaxWidth(), secondary = true) {
                 ctx.startActivity(
                     Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", ctx.packageName, null))
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                 )
-            },
-            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-        ) { Text("앱 설정 열기") }
+            }
+        }
     }
 }
 
 @Composable
-fun ModeButton(text: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    if (selected) Button(onClick = onClick, modifier = modifier, contentPadding = PaddingValues(8.dp)) { Text(text, fontSize = 13.sp) }
-    else OutlinedButton(onClick = onClick, modifier = modifier, contentPadding = PaddingValues(8.dp)) { Text(text, fontSize = 13.sp) }
+fun GlassSegmented(options: List<String>, selected: Int, modifier: Modifier = Modifier, onSelect: (Int) -> Unit) {
+    val haptic = LocalHapticFeedback.current
+    val shape = RoundedCornerShape(50)
+    Row(modifier.clip(shape).background(Color(0x14FFFFFF)).border(1.dp, Color(0x22FFFFFF), shape).padding(4.dp)) {
+        options.forEachIndexed { i, o ->
+            val sel = i == selected
+            Box(
+                Modifier
+                    .weight(1f)
+                    .clip(shape)
+                    .background(
+                        if (sel) Brush.linearGradient(listOf(RG.BtnStart, RG.BtnEnd))
+                        else Brush.linearGradient(listOf(Color.Transparent, Color.Transparent)),
+                    )
+                    .clickable {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onSelect(i)
+                    }
+                    .padding(vertical = 10.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(o, fontSize = 13.sp, fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium, color = if (sel) Color.White else RG.Sub)
+            }
+        }
+    }
+}
+
+// ── 0) 홈 대시보드 ────────────────────────────────────────────────────────
+
+@Composable
+fun ScoreRing(score: Int?, scanning: Boolean, progress: Float, label: String, modifier: Modifier = Modifier) {
+    val anim by animateFloatAsState((score ?: 0) / 100f, tween(1400, easing = FastOutSlowInEasing), label = "score")
+    val t = rememberInfiniteTransition(label = "ring")
+    val sweep by t.animateFloat(0f, 360f, infiniteRepeatable(tween(2200, easing = LinearEasing)), label = "sweep")
+    val idle by t.animateFloat(0f, 360f, infiniteRepeatable(tween(16000, easing = LinearEasing)), label = "idle")
+    val pulse by t.animateFloat(0.6f, 1f, infiniteRepeatable(tween(1800), RepeatMode.Reverse), label = "pulse")
+    val color = when {
+        scanning || score == null -> RG.Cyan
+        score >= 85 -> Level.OK.color()
+        score >= 60 -> Level.WARN.color()
+        else -> Level.DANGER.color()
+    }
+    Box(modifier.aspectRatio(1f), contentAlignment = Alignment.Center) {
+        Canvas(Modifier.fillMaxSize()) {
+            val s = size.minDimension
+            val c = center
+            val r = s * 0.39f
+            val sw = s * 0.045f
+            drawCircle(Brush.radialGradient(listOf(color.copy(alpha = 0.20f * pulse), Color.Transparent), center = c, radius = s * 0.5f), radius = s * 0.5f, center = c)
+            // 바깥 눈금
+            rotate(idle, c) {
+                for (i in 0 until 72) {
+                    val ang = Math.toRadians(i * 5.0)
+                    val major = i % 6 == 0
+                    val r1 = s * 0.485f
+                    val r2 = if (major) s * 0.455f else s * 0.47f
+                    val ca = cos(ang).toFloat()
+                    val sa = sin(ang).toFloat()
+                    drawLine(
+                        if (major) color.copy(alpha = 0.55f) else Color(0x30FFFFFF),
+                        Offset(c.x + r1 * ca, c.y + r1 * sa), Offset(c.x + r2 * ca, c.y + r2 * sa),
+                        if (major) 3f else 1.5f,
+                    )
+                }
+            }
+            drawCircle(Color(0x14FFFFFF), r, c, style = Stroke(sw))
+            val tl = Offset(c.x - r, c.y - r)
+            val sz = GSize(2 * r, 2 * r)
+            if (scanning) {
+                // 레이더 스윕
+                rotate(sweep, c) {
+                    val rr = r * 0.9f
+                    drawArc(
+                        Brush.sweepGradient(listOf(Color.Transparent, Color.Transparent, RG.Cyan.copy(alpha = 0.35f)), center = c),
+                        startAngle = 0f, sweepAngle = 360f, useCenter = true,
+                        topLeft = Offset(c.x - rr, c.y - rr), size = GSize(2 * rr, 2 * rr),
+                    )
+                    drawLine(RG.Cyan.copy(alpha = 0.9f), c, Offset(c.x + rr, c.y), 2.5f)
+                }
+                drawArc(
+                    Brush.sweepGradient(listOf(RG.Cyan, RG.Violet, RG.Cyan), center = c),
+                    startAngle = -90f, sweepAngle = 360f * progress.coerceIn(0.02f, 1f), useCenter = false,
+                    topLeft = tl, size = sz, style = Stroke(sw, cap = StrokeCap.Round),
+                )
+            } else if (score != null) {
+                drawArc(
+                    Brush.sweepGradient(listOf(color.copy(alpha = 0.35f), color, color.copy(alpha = 0.35f)), center = c),
+                    startAngle = -90f, sweepAngle = 360f * anim, useCenter = false,
+                    topLeft = tl, size = sz, style = Stroke(sw, cap = StrokeCap.Round),
+                )
+            } else {
+                rotate(idle * 2, c) {
+                    drawArc(
+                        RG.Cyan.copy(alpha = 0.5f), startAngle = 0f, sweepAngle = 60f, useCenter = false,
+                        topLeft = tl, size = sz, style = Stroke(sw, cap = StrokeCap.Round),
+                    )
+                }
+            }
+            drawCircle(Color(0x12FFFFFF), r * 0.78f, c, style = Stroke(1.5f))
+            drawCircle(Color(0x0BFFFFFF), r * 0.56f, c, style = Stroke(1f))
+        }
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(
+                if (scanning) "${(progress * 100).toInt()}" else score?.toString() ?: "--",
+                fontSize = 68.sp, fontWeight = FontWeight.Black, letterSpacing = (-2).sp, lineHeight = 70.sp,
+            )
+            Text(label, fontSize = 12.sp, color = color, letterSpacing = 4.sp, fontFamily = Mono, fontWeight = FontWeight.Bold)
+        }
+    }
+}
+
+@Composable
+fun BentoTile(
+    glyph: Glyph, title: String, value: String, sub: String, level: Level?,
+    modifier: Modifier = Modifier, onClick: () -> Unit,
+) {
+    val accent = level?.color() ?: RG.Cyan
+    GlassCard(modifier, glow = if (level == Level.DANGER) accent else null, onClick = onClick) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                Modifier.size(38.dp).clip(RoundedCornerShape(12.dp)).background(accent.copy(alpha = 0.14f))
+                    .border(1.dp, accent.copy(alpha = 0.3f), RoundedCornerShape(12.dp)),
+                contentAlignment = Alignment.Center,
+            ) { GlyphIcon(glyph, accent, 20.dp) }
+            Spacer(Modifier.weight(1f))
+            if (level != null) StatusDot(accent)
+        }
+        Text(value, fontSize = 24.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.5).sp, modifier = Modifier.padding(top = 14.dp), maxLines = 1)
+        Text(title, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 2.dp))
+        Text(sub, fontSize = 12.sp, color = RG.Sub, maxLines = 2, lineHeight = 16.sp, modifier = Modifier.padding(top = 2.dp))
+    }
+}
+
+fun worst(levels: List<Level>): Level? = levels.maxByOrNull { it.ordinal }
+
+@Composable
+fun HomeScreen(vm: RoomGuardViewModel, go: (Int) -> Unit) {
+    val score = vm.score
+    val scanning = vm.fullBusy
+    val haptic = LocalHapticFeedback.current
+    val ctx = LocalContext.current
+    LaunchedEffect(vm.fullDone) {
+        if (vm.fullDone) {
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            if ((vm.score ?: 100) < 60) vibrate(ctx)
+        }
+    }
+    val label = when {
+        scanning -> "SCANNING"
+        score == null -> "READY"
+        score >= 85 -> "SECURE"
+        score >= 60 -> "CAUTION"
+        else -> "THREAT"
+    }
+    val headline = when {
+        scanning -> "와이파이, 같은 망 기기, 블루투스를 동시에 훑고 있어요. 20초 정도 걸려요."
+        score == null -> "숙소에 들어오면 전체 자동 점검을 먼저 누르고, 마지막에 렌즈 스윕으로 마무리하세요."
+        score >= 85 -> if (vm.lensUsed) "큰 위험 신호가 없어요. 편하게 쉬어도 좋아요." else "네트워크 쪽은 깨끗해요. 와이파이에 안 붙는 몰카도 있으니 렌즈 스윕까지 해 주세요."
+        score >= 60 -> "확인이 필요한 항목이 있어요. 주황색 카드를 눌러 내용을 확인해 보세요."
+        else -> "위험 신호가 발견됐어요. 빨간 카드를 열어 위치를 확인하고, 객실 안이라면 숙소와 112에 알리세요."
+    }
+
+    val w = vm.wifiReport
+    val n = vm.netReport
+    val wifiLevel = w?.let { worst(it.findings.map { f -> f.level }.filter { l -> l != Level.INFO }) ?: Level.OK }
+    val netSus = n?.hosts?.count { it.level >= Level.WARN } ?: 0
+    val netLevel = n?.let { worst(it.hosts.map { h -> h.level }.filter { l -> l != Level.INFO }) ?: Level.OK }
+    val bleSus = vm.bleDevices.count { it.level >= Level.WARN }
+    val bleLevel = if (!vm.bleDone) null else worst(vm.bleDevices.map { it.level }.filter { it != Level.INFO }) ?: Level.OK
+    val lensLevel = if (!vm.lensUsed) null else if (vm.lensRecords > 0) Level.DANGER else Level.OK
+    val checked = vm.checks.values.count { it }
+
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 10.dp, bottom = 120.dp)) {
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                GlyphIcon(Glyph.HOME, RG.Cyan, 22.dp)
+                Spacer(Modifier.width(8.dp))
+                Text("ROOMGUARD", fontFamily = Mono, fontWeight = FontWeight.Bold, letterSpacing = 4.sp, fontSize = 14.sp)
+                Spacer(Modifier.weight(1f))
+                Text("ON-DEVICE", fontFamily = Mono, fontSize = 10.sp, letterSpacing = 2.sp, color = RG.Dim)
+            }
+        }
+        item {
+            ScoreRing(score, scanning, vm.fullProgress, label, Modifier.fillMaxWidth().padding(horizontal = 30.dp, vertical = 12.dp))
+        }
+        item {
+            Text(headline, fontSize = 15.sp, lineHeight = 22.sp, color = RG.Sub, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp))
+        }
+        item {
+            Column(Modifier.padding(top = 18.dp)) {
+                NeonButton(
+                    if (scanning) "점검 중… ${(vm.fullProgress * 100).toInt()}%" else if (vm.fullDone) "다시 전체 점검" else "전체 자동 점검",
+                    Modifier.fillMaxWidth(), enabled = !scanning,
+                ) { vm.runFullScan() }
+                if (scanning) NeonProgress(vm.fullProgress, Modifier.padding(top = 12.dp))
+                if (!scanning && (vm.fullDone || score != null) && !vm.lensUsed) {
+                    Spacer(Modifier.height(10.dp))
+                    NeonButton("마무리: 렌즈 스윕 시작", Modifier.fillMaxWidth(), secondary = true) { go(1) }
+                }
+            }
+        }
+        item { SectionLabel("MODULES") }
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                BentoTile(
+                    Glyph.LENS, "렌즈 스윕",
+                    if (!vm.lensUsed) "미실시" else "의심 ${vm.lensRecords}건",
+                    "플래시 깜빡임으로 렌즈 반사를 찾아요. 와이파이에 안 붙는 몰카까지 잡는 핵심 검사예요.",
+                    lensLevel, Modifier.fillMaxWidth(),
+                ) { go(1) }
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    BentoTile(
+                        Glyph.WIFI, "와이파이",
+                        if (vm.wifiBusy) "검사 중" else w?.security ?: "—",
+                        w?.findings?.firstOrNull()?.title ?: "암호화·가짜 AP·변조",
+                        wifiLevel, Modifier.weight(1f),
+                    ) { go(2) }
+                    BentoTile(
+                        Glyph.NET, "같은 망 기기",
+                        if (vm.netBusy) "${(vm.netProgress * 100).toInt()}%" else n?.let { "${it.hosts.size}대" } ?: "—",
+                        if (n == null) "IP 카메라 탐지" else if (netSus > 0) "의심 ${netSus}대" else "카메라 없음",
+                        netLevel, Modifier.weight(1f),
+                    ) { go(3) }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    BentoTile(
+                        Glyph.BLE, "블루투스",
+                        if (vm.bleBusy) "${(vm.bleProgress * 100).toInt()}%" else if (vm.bleDone) "${vm.bleDevices.size}개" else "—",
+                        if (!vm.bleDone) "추적기·카메라 기기" else if (bleSus > 0) "주의 ${bleSus}개" else "추적기 없음",
+                        bleLevel, Modifier.weight(1f),
+                    ) { go(4) }
+                    BentoTile(
+                        Glyph.CHECK, "직접 점검",
+                        "$checked/${CHECKLIST.size}",
+                        "숨기기 쉬운 곳 체크리스트",
+                        if (checked == CHECKLIST.size) Level.OK else null, Modifier.weight(1f),
+                    ) { go(5) }
+                }
+            }
+        }
+        item {
+            Text(
+                "모든 검사는 폰 안에서만 처리되고, 어디에도 전송되지 않아요.",
+                fontSize = 12.sp, color = RG.Dim, textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth().padding(top = 20.dp),
+            )
+        }
+    }
 }
 
 // ── 1) 렌즈 화면 ─────────────────────────────────────────────────────────
 
 @Composable
-fun LensScreen() {
+fun LensScreen(vm: RoomGuardViewModel) {
     val ctx = LocalContext.current
     if (!ctx.hasPerm(Manifest.permission.CAMERA)) { PermissionNeeded("카메라"); return }
 
@@ -1547,6 +2128,10 @@ fun LensScreen() {
     }
     val executor = remember { Executors.newSingleThreadExecutor() }
     val tone = remember { try { ToneGenerator(AudioManager.STREAM_NOTIFICATION, 80) } catch (_: Exception) { null } }
+
+    val t = rememberInfiniteTransition(label = "hud")
+    val scanY by t.animateFloat(0.05f, 0.95f, infiniteRepeatable(tween(2600, easing = LinearEasing), RepeatMode.Reverse), label = "scan")
+    val pulse by t.animateFloat(0f, 1f, infiniteRepeatable(tween(900, easing = LinearEasing)), label = "pulse")
 
     // 가장 먼저 선언 → 가장 나중에 정리됨 (카메라 해제 후 executor 종료)
     DisposableEffect(Unit) {
@@ -1593,6 +2178,7 @@ fun LensScreen() {
                     val fresh = f.spots.filter { it.state == SpotState.SUSPECT && it.id !in suspects }.map { it.id }
                     if (fresh.isNotEmpty()) {
                         suspects.addAll(fresh)
+                        vm.lensRecords = suspects.size
                         try { tone?.startTone(ToneGenerator.TONE_PROP_BEEP2, 250) } catch (_: Exception) {}
                         vibrate(ctx)
                     }
@@ -1602,6 +2188,7 @@ fun LensScreen() {
             try {
                 p.unbindAll()
                 camera = p.bindToLifecycle(owner, selector, preview, a)
+                vm.lensUsed = true
             } catch (e: Exception) {
                 frame = frame.copy(status = "카메라를 열 수 없어요: ${e.message}")
             }
@@ -1645,54 +2232,113 @@ fun LensScreen() {
     val suspectNow = frame.spots.count { it.state == SpotState.SUSPECT }
     val checking = frame.spots.count { it.state == SpotState.CHECKING }
     val lights = frame.spots.count { it.state == SpotState.LIGHT }
+    val hudColor = if (suspectNow > 0) Level.DANGER.color() else RG.Cyan
 
-    Column(Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
-        Row(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
-            ModeButton("렌즈 반사 (후면+플래시)", !irMode, Modifier.weight(1f)) { irMode = false }
-            Spacer(Modifier.width(8.dp))
-            ModeButton("적외선 (전면, 불 끄고)", irMode, Modifier.weight(1f)) { irMode = true }
+    Column(Modifier.fillMaxSize().padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 10.dp)) {
+            Column(Modifier.weight(1f)) {
+                Text("LENS SWEEP", fontSize = 11.sp, letterSpacing = 3.sp, color = RG.Cyan, fontFamily = Mono, fontWeight = FontWeight.SemiBold)
+                Text("렌즈 탐지", fontSize = 24.sp, fontWeight = FontWeight.Bold)
+            }
+            Text(
+                "기록 ${suspects.size} ↺",
+                fontSize = 13.sp, color = RG.Sub, fontFamily = Mono,
+                modifier = Modifier.clip(RoundedCornerShape(50)).background(Color(0x14FFFFFF))
+                    .clickable { suspects.clear(); vm.lensRecords = 0 }.padding(horizontal = 12.dp, vertical = 7.dp),
+            )
         }
+        GlassSegmented(listOf("렌즈 반사 · 후면", "적외선 · 전면"), if (irMode) 1 else 0, Modifier.fillMaxWidth()) { irMode = it == 1 }
+        Spacer(Modifier.height(12.dp))
         Box(
-            Modifier.fillMaxWidth().weight(1f).clip(RoundedCornerShape(16.dp)).background(Color.Black),
+            Modifier.fillMaxWidth().weight(1f)
+                .shadow(24.dp, RoundedCornerShape(28.dp), ambientColor = hudColor, spotColor = hudColor)
+                .clip(RoundedCornerShape(28.dp)).background(Color.Black)
+                .border(1.dp, hudColor.copy(alpha = 0.5f), RoundedCornerShape(28.dp)),
         ) {
             AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
-            Canvas(Modifier.fillMaxSize()) { drawSpots(frame) }
+            Canvas(Modifier.fillMaxSize()) {
+                drawHud(scanY, hudColor)
+                drawSpots(frame, pulse)
+            }
             Text(
                 frame.status,
-                color = Color.White,
-                fontSize = 13.sp,
-                modifier = Modifier.align(Alignment.TopCenter).padding(8.dp)
-                    .background(Color(0xAA000000), RoundedCornerShape(8.dp))
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                color = Color.White, fontSize = 12.sp,
+                modifier = Modifier.align(Alignment.TopCenter).padding(12.dp)
+                    .clip(RoundedCornerShape(50)).background(Color(0x99000000))
+                    .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(50))
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
             )
             if (suspectNow > 0) {
                 Text(
-                    "⚠ 렌즈 의심 반사 ${suspectNow}개 — 빨간 원 위치를 직접 확인하세요",
-                    color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp,
-                    modifier = Modifier.align(Alignment.BottomCenter).padding(10.dp)
-                        .background(Color(0xDDB3261E), RoundedCornerShape(10.dp))
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    "렌즈 의심 반사 ${suspectNow}개 · 빨간 표적을 직접 확인하세요",
+                    color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp,
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(12.dp)
+                        .shadow(16.dp, RoundedCornerShape(16.dp), ambientColor = Level.DANGER.color(), spotColor = Level.DANGER.color())
+                        .clip(RoundedCornerShape(16.dp)).background(Color(0xE6C4163B))
+                        .padding(horizontal = 14.dp, vertical = 9.dp),
                 )
             }
         }
-        Row(Modifier.fillMaxWidth().padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("🔴 의심 $suspectNow   🟡 확인 중 $checking   ⚪ 광원 $lights", fontSize = 14.sp, modifier = Modifier.weight(1f))
-            Text(
-                "기록 ${suspects.size}건 ↺",
-                fontSize = 13.sp, color = SubText,
-                modifier = Modifier.clickable { suspects.clear() }.padding(6.dp),
-            )
+        Row(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            CountPill("의심", suspectNow, Level.DANGER.color(), Modifier.weight(1f))
+            CountPill("확인 중", checking, Level.WARN.color(), Modifier.weight(1f))
+            CountPill("광원", lights, RG.Sub, Modifier.weight(1f))
         }
         Text(
-            if (irMode) "방 불을 모두 끄고 전면 카메라로 천천히 둘러보세요. 적외선 LED는 화면에 보라색·흰색 점으로 보여요. 계속 빛나는 점은 대기전력 LED일 수도 있으니 직접 확인하세요."
-            else "가능하면 불을 끄고, 폰을 가슴 높이에서 천천히 돌리며 비추세요. 플래시를 껐다 켰다 하며 '켤 때만 반짝이는 점'만 빨간 원으로 표시해요. 거울·금속 나사·유리 반사도 걸릴 수 있으니 빨간 원 위치를 가까이 가서 확인하세요.",
-            fontSize = 12.sp, color = SubText, lineHeight = 17.sp,
-            modifier = Modifier.padding(top = 2.dp, bottom = 8.dp),
+            if (irMode) "방 불을 모두 끄고 천천히 둘러보세요. 적외선 LED는 보라색·흰색 점으로 보여요."
+            else "불을 끄고 가슴 높이에서 천천히 비추세요. 플래시를 켤 때만 반짝이는 점을 빨간 표적으로 표시해요.",
+            fontSize = 12.sp, color = RG.Sub, lineHeight = 17.sp, modifier = Modifier.padding(top = 10.dp),
         )
     }
 }
 
-fun DrawScope.drawSpots(f: LensFrame) {
+@Composable
+fun CountPill(label: String, count: Int, color: Color, modifier: Modifier = Modifier) {
+    Row(
+        modifier.clip(RoundedCornerShape(16.dp)).background(Color(0x12FFFFFF))
+            .border(1.dp, if (count > 0) color.copy(alpha = 0.5f) else Color(0x1AFFFFFF), RoundedCornerShape(16.dp))
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(8.dp).clip(CircleShape).background(color))
+        Spacer(Modifier.width(8.dp))
+        Text(label, fontSize = 12.sp, color = RG.Sub, modifier = Modifier.weight(1f))
+        Text("$count", fontSize = 16.sp, fontWeight = FontWeight.Bold, fontFamily = Mono)
+    }
+}
+
+fun DrawScope.drawHud(scanY: Float, color: Color) {
+    val w = size.width
+    val h = size.height
+    val len = 30.dp.toPx()
+    val m = 14.dp.toPx()
+    val sw = 3.dp.toPx()
+    // 모서리 브래킷
+    listOf(
+        Triple(Offset(m, m), 1f, 1f), Triple(Offset(w - m, m), -1f, 1f),
+        Triple(Offset(m, h - m), 1f, -1f), Triple(Offset(w - m, h - m), -1f, -1f),
+    ).forEach { (o, dx, dy) ->
+        drawLine(color, o, Offset(o.x + len * dx, o.y), sw, cap = StrokeCap.Round)
+        drawLine(color, o, Offset(o.x, o.y + len * dy), sw, cap = StrokeCap.Round)
+    }
+    // 스캔 라인
+    val y = h * scanY
+    val band = 70.dp.toPx()
+    drawRect(
+        Brush.verticalGradient(listOf(Color.Transparent, color.copy(alpha = 0.16f)), startY = y - band, endY = y),
+        topLeft = Offset(0f, y - band), size = GSize(w, band),
+    )
+    drawLine(color.copy(alpha = 0.8f), Offset(0f, y), Offset(w, y), 1.5.dp.toPx())
+    // 가운데 조준선
+    val r = 16.dp.toPx()
+    drawCircle(color.copy(alpha = 0.45f), r, center, style = Stroke(1.dp.toPx()))
+    drawLine(color.copy(alpha = 0.45f), Offset(center.x - r * 1.8f, center.y), Offset(center.x - r * 0.6f, center.y), 1.dp.toPx())
+    drawLine(color.copy(alpha = 0.45f), Offset(center.x + r * 0.6f, center.y), Offset(center.x + r * 1.8f, center.y), 1.dp.toPx())
+    drawLine(color.copy(alpha = 0.45f), Offset(center.x, center.y - r * 1.8f), Offset(center.x, center.y - r * 0.6f), 1.dp.toPx())
+    drawLine(color.copy(alpha = 0.45f), Offset(center.x, center.y + r * 0.6f), Offset(center.x, center.y + r * 1.8f), 1.dp.toPx())
+}
+
+fun DrawScope.drawSpots(f: LensFrame, pulse: Float) {
     val vw = size.width
     val vh = size.height
     val a = f.aspect
@@ -1706,10 +2352,17 @@ fun DrawScope.drawSpots(f: LensFrame) {
         val rad = max(22f, s.r * cw * 2.5f)
         when (s.state) {
             SpotState.SUSPECT -> {
-                drawCircle(Color(0x55FF3B3B), rad, c)
-                drawCircle(Color(0xFFFF3B3B), rad, c, style = Stroke(width = if (s.strong) 9f else 6f))
+                val col = Color(0xFFFF4D6D)
+                drawCircle(col.copy(alpha = 0.16f), rad * 1.5f, c)
+                drawCircle(col.copy(alpha = 0.7f * (1f - pulse)), rad * (1.1f + 0.9f * pulse), c, style = Stroke(3f))
+                drawCircle(col, rad, c, style = Stroke(width = if (s.strong) 7f else 5f))
+                val g = rad * 0.55f
+                drawLine(col, Offset(c.x - rad - g, c.y), Offset(c.x - rad + g * 0.5f, c.y), 4f, cap = StrokeCap.Round)
+                drawLine(col, Offset(c.x + rad - g * 0.5f, c.y), Offset(c.x + rad + g, c.y), 4f, cap = StrokeCap.Round)
+                drawLine(col, Offset(c.x, c.y - rad - g), Offset(c.x, c.y - rad + g * 0.5f), 4f, cap = StrokeCap.Round)
+                drawLine(col, Offset(c.x, c.y + rad - g * 0.5f), Offset(c.x, c.y + rad + g), 4f, cap = StrokeCap.Round)
             }
-            SpotState.CHECKING -> drawCircle(Color(0xFFFFC857), rad, c, style = Stroke(width = 3f))
+            SpotState.CHECKING -> drawCircle(Color(0xFFFFC24D), rad, c, style = Stroke(width = 3f))
             SpotState.LIGHT -> drawCircle(
                 Color(0x99FFFFFF), rad * 0.7f, c,
                 style = Stroke(width = 2f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 8f))),
@@ -1725,38 +2378,49 @@ fun WifiScreen(vm: RoomGuardViewModel) {
     val ctx = LocalContext.current
     if (!ctx.hasPerm(Manifest.permission.ACCESS_FINE_LOCATION)) { PermissionNeeded("위치(와이파이 목록 확인용)"); return }
     val r = vm.wifiReport
-    LazyColumn(Modifier.fillMaxSize().padding(horizontal = 14.dp)) {
-        item { Column {
-            Header("와이파이 보안 검사", "연결한 와이파이가 안전한지, 통신이 변조되는지, 주변에 카메라가 띄운 와이파이가 있는지 확인해요.")
-            Button(onClick = { vm.runWifiCheck() }, enabled = !vm.wifiBusy, modifier = Modifier.fillMaxWidth()) {
-                Text(if (vm.wifiBusy) "검사 중… (약 10초)" else if (r == null) "검사 시작" else "다시 검사")
-            }
-            if (vm.wifiBusy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(vertical = 8.dp))
-        } }
-        if (r != null) {
-            item {
-                Text(
-                    "연결: ${r.ssid ?: "-"}  ·  ${r.security ?: "보안 방식 확인 불가"}",
-                    fontSize = 14.sp, color = SubText, modifier = Modifier.padding(vertical = 10.dp),
-                )
-            }
-            items(r.findings) { FindingCard(it) }
-            item { Text("주변 와이파이 ${r.nearby.size}개", fontWeight = FontWeight.Bold, fontSize = 16.sp, modifier = Modifier.padding(top = 16.dp, bottom = 6.dp)) }
-            items(r.nearby) { ap ->
-                Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text(ap.ssid, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                        Text(
-                            "${ap.security} · ${ap.rssi}dBm · ${if (ap.freq > 4900) "5GHz" else "2.4GHz"}" + (if (ap.note.isNotBlank()) "\n${ap.note}" else ""),
-                            fontSize = 12.sp, color = SubText,
-                        )
-                    }
-                    if (ap.flag != Level.OK) LevelChip(ap.flag)
-                }
-                HorizontalDivider(color = Color(0xFF223040))
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 18.dp, end = 18.dp, bottom = 120.dp)) {
+        item {
+            Column {
+                ScreenHeader("WI-FI AUDIT", "와이파이 보안", "연결한 와이파이가 안전한지, 통신이 변조되는지, 주변에 카메라가 띄운 와이파이가 있는지 확인해요.")
+                NeonButton(if (vm.wifiBusy) "검사 중…" else if (r == null) "검사 시작" else "다시 검사", Modifier.fillMaxWidth(), enabled = !vm.wifiBusy) { vm.runWifiCheck() }
+                if (vm.wifiBusy) NeonProgress(null, Modifier.padding(top = 12.dp))
             }
         }
-        item { Spacer(Modifier.height(16.dp)) }
+        if (r != null) {
+            item {
+                GlassCard(Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 6.dp), padding = 14.dp) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        GlyphIcon(Glyph.WIFI, RG.Cyan, 26.dp)
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(r.ssid ?: "연결 안 됨", fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                            Text(r.security ?: "보안 방식 확인 불가", fontSize = 12.sp, color = RG.Sub, fontFamily = Mono)
+                        }
+                    }
+                }
+            }
+            items(r.findings) { FindingCard(it) }
+            item { SectionLabel("NEARBY · ${r.nearby.size}") }
+            item {
+                GlassCard(Modifier.fillMaxWidth(), padding = 6.dp) {
+                    r.nearby.forEachIndexed { i, ap ->
+                        Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                            SignalBars(ap.rssi, if (ap.flag >= Level.WARN) ap.flag.color() else RG.Cyan)
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(ap.ssid, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                                Text(
+                                    "${ap.security} · ${ap.rssi}dBm · ${if (ap.freq > 4900) "5GHz" else "2.4GHz"}" + (if (ap.note.isNotBlank()) "\n${ap.note}" else ""),
+                                    fontSize = 12.sp, color = RG.Sub, lineHeight = 16.sp,
+                                )
+                            }
+                            if (ap.flag != Level.OK) LevelChip(ap.flag)
+                        }
+                        if (i < r.nearby.size - 1) Box(Modifier.fillMaxWidth().padding(horizontal = 10.dp).height(1.dp).background(RG.Line))
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1765,37 +2429,45 @@ fun WifiScreen(vm: RoomGuardViewModel) {
 @Composable
 fun NetworkScreen(vm: RoomGuardViewModel) {
     val r = vm.netReport
-    LazyColumn(Modifier.fillMaxSize().padding(horizontal = 14.dp)) {
-        item { Column {
-            Header("같은 와이파이 기기 검사", "숙소 와이파이에 붙어 있는 IP 카메라를 찾아요. 카메라 전용 포트, 영상 스트리밍(RTSP) 응답, 카메라 웹페이지, ONVIF·UPnP·mDNS 신호를 확인해요.")
-            Button(onClick = { vm.runNetScan() }, enabled = !vm.netBusy, modifier = Modifier.fillMaxWidth()) {
-                Text(if (vm.netBusy) "검사 중…" else if (r == null) "검사 시작 (약 20초)" else "다시 검사")
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 18.dp, end = 18.dp, bottom = 120.dp)) {
+        item {
+            Column {
+                ScreenHeader("NETWORK SCAN", "같은 망 기기", "숙소 와이파이에 붙은 IP 카메라를 찾아요. 카메라 포트, 영상 스트리밍(RTSP) 응답, 카메라 웹페이지, ONVIF·UPnP·mDNS 신호를 확인해요.")
+                NeonButton(if (vm.netBusy) "검사 중…" else if (r == null) "검사 시작 · 약 20초" else "다시 검사", Modifier.fillMaxWidth(), enabled = !vm.netBusy) { vm.runNetScan() }
+                if (vm.netBusy) {
+                    NeonProgress(vm.netProgress, Modifier.padding(top = 12.dp))
+                    Text(vm.netStage, fontSize = 12.sp, color = RG.Sub, fontFamily = Mono, modifier = Modifier.padding(top = 6.dp))
+                }
             }
-            if (vm.netBusy) {
-                LinearProgressIndicator(progress = { vm.netProgress }, modifier = Modifier.fillMaxWidth().padding(top = 10.dp))
-                Text(vm.netStage, fontSize = 12.sp, color = SubText, modifier = Modifier.padding(top = 4.dp))
-            }
-        } }
+        }
         if (r != null) {
-            if (r.subnet.isNotBlank()) item { Text("검사 범위: ${r.subnet}", fontSize = 13.sp, color = SubText, modifier = Modifier.padding(vertical = 8.dp)) }
+            if (r.subnet.isNotBlank()) item { SectionLabel("RANGE · ${r.subnet}") }
             items(r.notes) { FindingCard(it) }
-            if (r.hosts.isNotEmpty()) item { Text("발견한 기기 ${r.hosts.size}대", fontWeight = FontWeight.Bold, fontSize = 16.sp, modifier = Modifier.padding(top = 14.dp, bottom = 4.dp)) }
+            if (r.hosts.isNotEmpty()) item { SectionLabel("DEVICES · ${r.hosts.size}") }
             items(r.hosts) { h ->
-                Card(colors = CardDefaults.cardColors(containerColor = BgCard), modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
-                    Column(Modifier.padding(12.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            LevelChip(h.level)
-                            Spacer(Modifier.width(8.dp))
-                            Text(h.ip, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                            if (h.title.isNotBlank()) Text("  ${h.title}", fontSize = 13.sp, color = SubText, maxLines = 1)
+                val c = h.level.color()
+                GlassCard(Modifier.fillMaxWidth().padding(vertical = 5.dp), glow = if (h.level == Level.DANGER) c else null, padding = 14.dp) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            Modifier.size(34.dp).clip(RoundedCornerShape(10.dp)).background(c.copy(alpha = 0.14f)),
+                            contentAlignment = Alignment.Center,
+                        ) { GlyphIcon(Glyph.NET, c, 18.dp) }
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(h.ip, fontWeight = FontWeight.Bold, fontSize = 15.sp, fontFamily = Mono)
+                            if (h.title.isNotBlank()) Text(h.title, fontSize = 12.sp, color = RG.Sub, maxLines = 1)
                         }
-                        h.evidence.forEach { Text("• $it", fontSize = 13.sp, color = SubText, lineHeight = 18.sp, modifier = Modifier.padding(top = 4.dp)) }
-                        if (h.ports.isNotEmpty()) Text("열린 포트: ${h.ports.joinToString()}", fontSize = 12.sp, color = Color(0xFF7F8EA3), modifier = Modifier.padding(top = 6.dp))
+                        LevelChip(h.level)
+                    }
+                    h.evidence.forEach {
+                        Text("›  $it", fontSize = 13.sp, color = RG.Sub, lineHeight = 18.sp, modifier = Modifier.padding(top = 6.dp))
+                    }
+                    if (h.ports.isNotEmpty()) {
+                        Text("PORTS  ${h.ports.joinToString(" · ")}", fontSize = 11.sp, color = RG.Dim, fontFamily = Mono, modifier = Modifier.padding(top = 8.dp))
                     }
                 }
             }
         }
-        item { Spacer(Modifier.height(16.dp)) }
     }
 }
 
@@ -1808,39 +2480,43 @@ fun BleScreen(vm: RoomGuardViewModel) {
     if (!ctx.hasPerm(perm)) { PermissionNeeded("주변 기기(블루투스)"); return }
     val list = vm.bleDevices
     val trackers = list.filter { it.level >= Level.WARN }
-    LazyColumn(Modifier.fillMaxSize().padding(horizontal = 14.dp)) {
-        item { Column {
-            Header("블루투스 검사", "에어태그·갤럭시 스마트태그 같은 추적기와, 이름이 카메라처럼 보이는 블루투스 기기를 찾아요.")
-            Button(onClick = { vm.runBleScan() }, enabled = !vm.bleBusy, modifier = Modifier.fillMaxWidth()) {
-                Text(if (vm.bleBusy) "스캔 중…" else "20초 스캔")
-            }
-            if (vm.bleBusy) LinearProgressIndicator(progress = { vm.bleProgress }, modifier = Modifier.fillMaxWidth().padding(top = 10.dp))
-            vm.bleError?.let { FindingCard(Finding(Level.WARN, it)) }
-            if (vm.bleDone || list.isNotEmpty()) {
-                Spacer(Modifier.height(8.dp))
-                FindingCard(
-                    if (trackers.isEmpty()) Finding(Level.OK, "추적기·카메라 의심 기기 없음", "블루투스 기기 ${list.size}개를 확인했어요.")
-                    else Finding(
-                        trackers.maxOf { it.level }, "주의할 기기 ${trackers.size}개",
-                        "신호(dBm)가 -55보다 세면 1m 안에 있어요. 폰을 들고 다니며 숫자가 가장 커지는 곳을 찾아보세요. 동행이나 옆방 투숙객 물건일 수도 있어요.",
-                    ),
-                )
-            }
-        } }
-        items(list) { d ->
-            Row(Modifier.fillMaxWidth().padding(vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(d.name.ifBlank { d.kind }, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                    Text(
-                        "${d.kind} · ${d.rssi}dBm · ${proximity(d.rssi)}" + (if (d.note.isNotBlank()) "\n${d.note}" else ""),
-                        fontSize = 12.sp, color = SubText, lineHeight = 17.sp,
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 18.dp, end = 18.dp, bottom = 120.dp)) {
+        item {
+            Column {
+                ScreenHeader("BLUETOOTH", "블루투스 · 추적기", "에어태그·갤럭시 스마트태그 같은 추적기와, 이름이 카메라처럼 보이는 블루투스 기기를 찾아요.")
+                NeonButton(if (vm.bleBusy) "스캔 중…" else "20초 스캔", Modifier.fillMaxWidth(), enabled = !vm.bleBusy) { vm.runBleScan() }
+                if (vm.bleBusy) NeonProgress(vm.bleProgress, Modifier.padding(top = 12.dp))
+                vm.bleError?.let { Spacer(Modifier.height(8.dp)); FindingCard(Finding(Level.WARN, it)) }
+                if (vm.bleDone || list.isNotEmpty()) {
+                    Spacer(Modifier.height(10.dp))
+                    FindingCard(
+                        if (trackers.isEmpty()) Finding(Level.OK, "추적기·카메라 의심 기기 없음", "블루투스 기기 ${list.size}개를 확인했어요.")
+                        else Finding(
+                            trackers.maxOf { it.level }, "주의할 기기 ${trackers.size}개",
+                            "신호가 -55dBm보다 세면 1m 안에 있어요. 폰을 들고 다니며 막대가 가장 많이 차는 곳을 찾아보세요. 동행이나 옆방 투숙객 물건일 수도 있어요.",
+                        ),
                     )
                 }
-                LevelChip(d.level)
             }
-            HorizontalDivider(color = Color(0xFF223040))
         }
-        item { Spacer(Modifier.height(16.dp)) }
+        if (list.isNotEmpty()) item { SectionLabel("DEVICES · ${list.size}") }
+        items(list) { d ->
+            val c = if (d.level >= Level.WARN) d.level.color() else RG.Cyan
+            GlassCard(Modifier.fillMaxWidth().padding(vertical = 4.dp), glow = if (d.level == Level.DANGER) c else null, padding = 12.dp, corner = 18.dp) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    SignalBars(d.rssi, c)
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(d.name.ifBlank { d.kind }, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                        Text(
+                            "${d.kind} · ${d.rssi}dBm · ${proximity(d.rssi)}" + (if (d.note.isNotBlank()) "\n${d.note}" else ""),
+                            fontSize = 12.sp, color = RG.Sub, lineHeight = 16.sp,
+                        )
+                    }
+                    LevelChip(d.level)
+                }
+            }
+        }
     }
 }
 
@@ -1861,31 +2537,55 @@ val CHECKLIST = listOf(
 
 @Composable
 fun ChecklistScreen(vm: RoomGuardViewModel) {
-    LazyColumn(Modifier.fillMaxSize().padding(horizontal = 14.dp)) {
-        item { Column {
-            Header("직접 점검", "앱 탐지는 보조 수단이에요. 몰카는 주로 아래 물건에 숨기니 렌즈 탭을 켜고 하나씩 확인하세요.")
-            MagnetCard()
-            Text("체크리스트", fontWeight = FontWeight.Bold, fontSize = 16.sp, modifier = Modifier.padding(top = 16.dp, bottom = 4.dp))
-        } }
-        items(CHECKLIST.size) { i ->
-            Row(
-                Modifier.fillMaxWidth().clickable { vm.checks[i] = !(vm.checks[i] ?: false) }.padding(vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Checkbox(checked = vm.checks[i] ?: false, onCheckedChange = { vm.checks[i] = it })
-                Text(CHECKLIST[i], fontSize = 14.sp, lineHeight = 20.sp)
+    val haptic = LocalHapticFeedback.current
+    val done = vm.checks.values.count { it }
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 18.dp, end = 18.dp, bottom = 120.dp)) {
+        item {
+            Column {
+                ScreenHeader("MANUAL SWEEP", "직접 점검", "몰카는 주로 아래 물건에 숨겨요. 렌즈 탭을 켜고 하나씩 확인하면서 체크하세요.")
+                MagnetCard()
+                SectionLabel("CHECKLIST · $done/${CHECKLIST.size}")
+                NeonProgress(done / CHECKLIST.size.toFloat(), Modifier.padding(bottom = 10.dp))
             }
         }
-        item { Column {
-            Spacer(Modifier.height(8.dp))
-            FindingCard(
-                Finding(
-                    Level.DANGER, "의심 물건을 찾았다면",
-                    "만지거나 떼지 말고 사진과 영상으로 위치를 남기세요. 그다음 숙소에 알리고 경찰(112)에 신고하세요. 지문·저장장치가 증거가 돼요.",
-                ),
-            )
-            Spacer(Modifier.height(16.dp))
-        } }
+        items(CHECKLIST.size) { i ->
+            val on = vm.checks[i] ?: false
+            val c = if (on) Level.OK.color() else Color(0x40FFFFFF)
+            GlassCard(
+                Modifier.fillMaxWidth().padding(vertical = 4.dp), padding = 14.dp, corner = 18.dp,
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    vm.checks[i] = !on
+                },
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        Modifier.size(24.dp).clip(CircleShape)
+                            .background(if (on) c.copy(alpha = 0.2f) else Color.Transparent)
+                            .border(2.dp, c, CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (on) Canvas(Modifier.size(12.dp)) {
+                            val s = size.minDimension
+                            val path = Path().apply { moveTo(0.1f * s, 0.5f * s); lineTo(0.4f * s, 0.8f * s); lineTo(0.9f * s, 0.2f * s) }
+                            drawPath(path, c, style = Stroke(width = s * 0.18f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                        }
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Text(CHECKLIST[i], fontSize = 14.sp, lineHeight = 20.sp, color = if (on) RG.Sub else RG.Text)
+                }
+            }
+        }
+        item {
+            Column(Modifier.padding(top = 8.dp)) {
+                FindingCard(
+                    Finding(
+                        Level.DANGER, "의심 물건을 찾았다면",
+                        "만지거나 떼지 말고 사진과 영상으로 위치를 남기세요. 그다음 숙소에 알리고 경찰(112)에 신고하세요. 지문·저장장치가 증거가 돼요.",
+                    ),
+                )
+            }
+        }
     }
 }
 
@@ -1911,28 +2611,34 @@ fun MagnetCard() {
     }
     val delta = base?.let { abs(mag - it) } ?: 0f
     val lvl = when {
-        base == null -> Level.INFO
+        base == null -> null
         delta > 40f -> Level.DANGER
         delta > 20f -> Level.WARN
         else -> Level.OK
     }
-    Card(colors = CardDefaults.cardColors(containerColor = BgCard), modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(14.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("자기장 센서", fontWeight = FontWeight.Bold, fontSize = 16.sp, modifier = Modifier.weight(1f))
-                LevelChip(lvl)
+    val accent = lvl?.color() ?: RG.Cyan
+    GlassCard(Modifier.fillMaxWidth(), glow = if (lvl == Level.DANGER) accent else null) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("EMF SENSOR", fontSize = 11.sp, letterSpacing = 3.sp, color = accent, fontFamily = Mono, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+            if (lvl != null) LevelChip(lvl)
+        }
+        if (!available) {
+            Text("이 폰엔 자기장 센서가 없어요.", color = RG.Sub, fontSize = 13.sp, modifier = Modifier.padding(top = 8.dp))
+        } else {
+            Row(verticalAlignment = Alignment.Bottom, modifier = Modifier.padding(top = 6.dp)) {
+                Text("%.0f".format(mag), fontSize = 44.sp, fontWeight = FontWeight.Black, letterSpacing = (-1).sp)
+                Text(" µT", fontSize = 16.sp, color = RG.Sub, modifier = Modifier.padding(bottom = 8.dp))
+                Spacer(Modifier.weight(1f))
+                if (base != null) Text("Δ %.0f".format(delta), fontSize = 20.sp, fontWeight = FontWeight.Bold, color = accent, fontFamily = Mono, modifier = Modifier.padding(bottom = 6.dp))
             }
-            if (!available) {
-                Text("이 폰엔 자기장 센서가 없어요.", color = SubText, fontSize = 13.sp)
-            } else {
-                Text("%.0f µT".format(mag), fontSize = 34.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(vertical = 4.dp))
-                Text(
-                    if (base == null) "빈 공간에서 '기준 잡기'를 누른 뒤, 의심 물건 가까이(1~2cm) 폰 윗부분을 대 보세요."
-                    else "기준 대비 변화 %.0f µT — 크게 튀면 전자기기·자석이 안에 있다는 뜻이에요. 충전기·스피커도 반응하니 '전원이 없어야 할 물건'에서 반응할 때 의심하세요.".format(delta),
-                    fontSize = 13.sp, color = SubText, lineHeight = 19.sp,
-                )
-                OutlinedButton(onClick = { base = mag }, modifier = Modifier.padding(top = 8.dp)) { Text(if (base == null) "기준 잡기" else "기준 다시 잡기") }
-            }
+            NeonProgress((delta / 60f).coerceIn(0f, 1f), Modifier.padding(vertical = 6.dp))
+            Text(
+                if (base == null) "빈 공간에서 '기준 잡기'를 누른 뒤, 의심 물건에 폰 윗부분을 1~2cm까지 가까이 대 보세요."
+                else "크게 튀면 안에 전자기기나 자석이 있다는 뜻이에요. 충전기·스피커도 반응하니, 전원이 없어야 할 물건에서 반응할 때 의심하세요.",
+                fontSize = 13.sp, color = RG.Sub, lineHeight = 19.sp,
+            )
+            Spacer(Modifier.height(10.dp))
+            NeonButton(if (base == null) "기준 잡기" else "기준 다시 잡기", Modifier.fillMaxWidth(), secondary = true) { base = mag }
         }
     }
 }
