@@ -11,7 +11,8 @@ package com.seol.roomguard
  *  2. 와이파이: 연결된 와이파이 보안 수준, 이블 트윈(가짜 AP), DNS·HTTP·HTTPS 변조, 주변 카메라 핫스팟 탐지
  *  3. 기기   : 같은 와이파이에 붙은 IP 카메라 탐지 (포트 스캔 + RTSP/HTTP 지문 + ONVIF·UPnP·mDNS 탐색)
  *  4. 블루투스: AirTag·SmartTag·Tile 등 추적기와 카메라 이름 BLE 기기 탐지
- *  5. 점검   : 육안 점검 체크리스트 + 자기장 센서
+ *  5. 점검   : 육안 체크리스트 + 자기장 + 초음파 스윕(실험)
+ *  6. 기록   : 점검 리포트 저장·공유
  *
  * 참고한 오픈소스 (Apache-2.0)
  *  - maluta/privacy-scanner : 카메라 포트·HTTP/RTSP 시그니처·카메라 제조사 OUI 목록
@@ -26,6 +27,18 @@ import android.bluetooth.BluetoothManager
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult as BleScanResult
 import android.bluetooth.le.ScanSettings
+import android.bluetooth.le.ScanFilter
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import androidx.activity.compose.BackHandler
+import org.json.JSONArray
+import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.PI
+import kotlin.math.log10
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -390,6 +403,7 @@ data class WifiReport(
 data class HostResult(
     val ip: String, val ports: List<Int>, val evidence: List<String>,
     val score: Int, val isGateway: Boolean, val title: String,
+    val name: String = "",
 ) {
     val level: Level
         get() = when {
@@ -406,7 +420,185 @@ data class BleDev(
     val kind: String, val level: Level, val note: String, val seen: Int,
 )
 
+data class ScanRecord(val time: Long, val place: String, val score: Int, val lines: List<String>)
+
+data class Zone(val title: String, val hint: String)
+
+/** 원스톱 점검 때 렌즈 스윕을 안내하는 구역 순서 (Room Check식 방별 가이드) */
+val ZONES = listOf(
+    Zone("침대 주변", "침대를 정면으로 바라보는 벽, TV, 액자, 시계, 에어컨을 천천히 비추세요."),
+    Zone("욕실", "거울, 수건걸이, 환풍기, 샤워기 거치대, 천장 모서리를 비추세요."),
+    Zone("전자기기 · 콘센트", "충전기, 멀티탭, 셋톱박스, 공유기, 화재감지기 앞면의 작은 구멍을 비추세요."),
+    Zone("입구 · 옷장", "현관 쪽 천장, 옷걸이·후크, 옷장 안 위쪽 모서리를 비추세요."),
+)
+
+/** 기기 안에만 저장 (SharedPreferences) — 내 기기 목록, 점검 기록 */
+class Store(ctx: Context) {
+    private val sp = ctx.getSharedPreferences("roomguard", Context.MODE_PRIVATE)
+
+    fun myDevices(): Set<String> = sp.getStringSet("my", emptySet())?.toSet() ?: emptySet()
+
+    fun setMyDevices(s: Set<String>) {
+        sp.edit().putStringSet("my", s).apply()
+    }
+
+    fun history(): List<ScanRecord> = try {
+        val arr = JSONArray(sp.getString("history", "[]"))
+        (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            val la = o.getJSONArray("lines")
+            ScanRecord(o.getLong("t"), o.getString("p"), o.getInt("s"), (0 until la.length()).map { la.getString(it) })
+        }
+    } catch (_: Exception) {
+        emptyList()
+    }
+
+    fun saveHistory(list: List<ScanRecord>) {
+        val arr = JSONArray()
+        list.take(50).forEach { r ->
+            arr.put(JSONObject().put("t", r.time).put("p", r.place).put("s", r.score).put("lines", JSONArray(r.lines)))
+        }
+        sp.edit().putString("history", arr.toString()).apply()
+    }
+}
+
+fun formatTime(t: Long): String = SimpleDateFormat("yyyy.MM.dd HH:mm", Locale.KOREA).format(Date(t))
+
 class RoomGuardViewModel(app: Application) : AndroidViewModel(app) {
+    private val store = Store(app)
+
+    // ── 내 기기 (Maple Labs식: 내 폰·이어폰·노트북은 경고와 점수에서 제외) ──
+    val myDevices = mutableStateListOf<String>().apply { addAll(store.myDevices()) }
+
+    fun isMine(key: String) = key in myDevices
+
+    fun toggleMine(key: String) {
+        if (key in myDevices) myDevices.remove(key) else myDevices.add(key)
+        store.setMyDevices(myDevices.toSet())
+    }
+
+    // ── 점검 기록 (HMA·Room Check식 날짜별 리포트) ──
+    var history by mutableStateOf(store.history())
+        private set
+    private var savedThisRun = true
+
+    fun saveReport(): Boolean {
+        val s = score ?: return false
+        val rec = ScanRecord(System.currentTimeMillis(), wifiReport?.ssid ?: "이름 없는 장소", s, reportLines())
+        history = listOf(rec) + history
+        store.saveHistory(history)
+        savedThisRun = true
+        return true
+    }
+
+    fun deleteRecord(r: ScanRecord) {
+        history = history - r
+        store.saveHistory(history)
+    }
+
+    private fun maybeAutoSave() {
+        if (!savedThisRun && !fullBusy && guideStep == null) saveReport()
+    }
+
+    fun reportLines(): List<String> {
+        val out = mutableListOf<String>()
+        wifiReport?.let { w ->
+            out += "와이파이: ${w.ssid ?: "-"} (${w.security ?: "보안 확인 불가"})"
+            w.findings.filter { it.level >= Level.WARN }.forEach { out += "  [${it.level.label()}] ${it.title}" }
+        }
+        netReport?.let { n ->
+            val sus = n.hosts.filter { it.level >= Level.WARN && !isMine("net:${it.ip}") }
+            out += "같은 망 기기: ${n.hosts.size}대, 의심 ${sus.size}대"
+            sus.forEach { out += "  [${it.level.label()}] ${it.ip} ${it.title.ifBlank { it.name }}" }
+        }
+        if (bleDone) {
+            val sus = bleDevices.filter { it.level >= Level.WARN && !isMine("ble:${it.addr}") }
+            out += "블루투스: ${bleDevices.size}개, 주의 ${sus.size}개"
+            sus.forEach { out += "  [${it.level.label()}] ${it.name.ifBlank { it.kind }} (${it.rssi}dBm)" }
+        }
+        out += if (lensUsed) "렌즈 스윕: 의심 반사 ${lensRecords}건" else "렌즈 스윕: 안 함"
+        out += "직접 점검: ${checks.values.count { it }}/${CHECKLIST.size}"
+        return out
+    }
+
+    fun shareText(r: ScanRecord): String =
+        "[룸가드 점검 리포트]\n${formatTime(r.time)} · ${r.place}\n안전 점수 ${r.score}/100\n\n" + r.lines.joinToString("\n")
+
+    // ── 원스톱: 자동 검사 + 구역별 렌즈 가이드 + 자동 저장 ──
+    var guideStep by mutableStateOf<Int?>(null)
+        private set
+
+    fun startOneStop() {
+        runFullScan()
+        guideStep = 0
+    }
+
+    fun nextZone() {
+        val g = guideStep ?: return
+        if (g + 1 >= ZONES.size) finishGuide() else guideStep = g + 1
+    }
+
+    fun finishGuide() {
+        guideStep = null
+        viewModelScope.launch {
+            while (fullBusy) delay(300)
+            maybeAutoSave()
+        }
+    }
+
+    // ── 블루투스 신호 추적 (가까워질수록 삐 소리가 빨라짐) ──
+    var trackAddr by mutableStateOf<String?>(null)
+        private set
+    var trackName by mutableStateOf("")
+        private set
+    var trackRssi by mutableStateOf<Int?>(null)
+        private set
+    var trackLastSeen by mutableLongStateOf(0L)
+        private set
+    private var trackCb: ScanCallback? = null
+
+    @SuppressLint("MissingPermission")
+    fun startTrack(d: BleDev) {
+        stopTrack()
+        val scanner = getApplication<Application>().getSystemService(BluetoothManager::class.java)?.adapter?.bluetoothLeScanner ?: return
+        trackAddr = d.addr
+        trackName = d.name.ifBlank { d.kind }
+        trackRssi = null
+        val cb = object : ScanCallback() {
+            override fun onScanResult(callbackType: Int, result: BleScanResult) {
+                if (result.device?.address != trackAddr) return
+                val prev = trackRssi
+                trackRssi = if (prev == null) result.rssi else (prev * 3 + result.rssi) / 4
+                trackLastSeen = SystemClock.elapsedRealtime()
+            }
+        }
+        trackCb = cb
+        try {
+            val filter = ScanFilter.Builder().setDeviceAddress(d.addr).build()
+            scanner.startScan(listOf(filter), ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), cb)
+        } catch (_: Exception) {
+            trackAddr = null
+            trackCb = null
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun stopTrack() {
+        val cb = trackCb
+        if (cb != null) {
+            try {
+                getApplication<Application>().getSystemService(BluetoothManager::class.java)?.adapter?.bluetoothLeScanner?.stopScan(cb)
+            } catch (_: Exception) {
+            }
+        }
+        trackCb = null
+        trackAddr = null
+    }
+
+    override fun onCleared() {
+        stopTrack()
+    }
+
     var wifiReport by mutableStateOf<WifiReport?>(null)
         private set
     var wifiBusy by mutableStateOf(false)
@@ -456,6 +648,7 @@ class RoomGuardViewModel(app: Application) : AndroidViewModel(app) {
         if (fullBusy) return
         fullBusy = true
         fullDone = false
+        savedThisRun = false
         runWifiCheck()
         runNetScan()
         runBleScan()
@@ -464,6 +657,7 @@ class RoomGuardViewModel(app: Application) : AndroidViewModel(app) {
             while (wifiBusy || netBusy || bleBusy) delay(300)
             fullBusy = false
             fullDone = true
+            maybeAutoSave()
         }
     }
 
@@ -478,10 +672,10 @@ class RoomGuardViewModel(app: Application) : AndroidViewModel(app) {
             w?.findings?.forEach {
                 penalty += when (it.level) { Level.DANGER -> 18; Level.WARN -> 7; else -> 0 }
             }
-            n?.hosts?.forEach {
+            n?.hosts?.filter { !isMine("net:${it.ip}") }?.forEach {
                 penalty += when (it.level) { Level.DANGER -> 30; Level.WARN -> 12; else -> 0 }
             }
-            bleDevices.forEach {
+            bleDevices.filter { !isMine("ble:${it.addr}") }.forEach {
                 penalty += when (it.level) { Level.DANGER -> 30; Level.WARN -> 6; else -> 0 }
             }
             penalty += lensRecords * 20
@@ -1281,9 +1475,20 @@ class NetScanner(private val ctx: Context) {
             val results = ips.map { ip ->
                 async(Dispatchers.IO) { analyzeHost(net, ip, openPorts[ip]?.toList()?.sorted() ?: emptyList(), disc[ip], ip == gw) }
             }.awaitAll().toMutableList()
-            alive.filter { it !in ips }.forEach { ip ->
-                results += HostResult(ip, emptyList(), listOf(if (ip == gw) "이 망의 공유기(게이트웨이)" else "응답은 하지만 카메라 포트는 닫힘 (폰·노트북 등)"), 0, ip == gw, if (ip == gw) "공유기" else "일반 기기")
-            }
+            results += alive.filter { it !in ips }.map { ip ->
+                async(Dispatchers.IO) {
+                    val nm = deviceName(net, ip)
+                    val camName = nm.isNotBlank() && CAM_NAME.containsMatchIn(nm)
+                    HostResult(
+                        ip, emptyList(),
+                        listOfNotNull(
+                            if (ip == gw) "이 망의 공유기(게이트웨이)" else "응답은 하지만 카메라 포트는 닫힘 (폰·노트북 등)",
+                            if (camName) "기기 이름에 카메라 흔적: $nm" else null,
+                        ),
+                        if (camName) 4 else 0, ip == gw, if (ip == gw) "공유기" else "", nm,
+                    )
+                }
+            }.awaitAll()
             progress(1f, "완료")
 
             val sorted = results.sortedWith(compareByDescending<HostResult> { it.score }.thenBy { it.ip })
@@ -1320,6 +1525,39 @@ class NetScanner(private val ctx: Context) {
             -1
         } finally {
             try { s.close() } catch (_: Exception) {}
+        }
+    }
+
+    private val CAM_NAME = Regex("(cam|ipc|hikvision|dahua|dvr|nvr|ezviz|reolink|tapo|imou|wyze|xmeye|yoosee|v380)", RegexOption.IGNORE_CASE)
+
+    /** NetBIOS 노드 상태 조회(UDP 137) — 윈도우 PC·저가 카메라·NAS가 자기 이름을 알려줌 */
+    private fun netbiosName(net: Network, ip: String): String? = try {
+        DatagramSocket().use { s ->
+            net.bindSocket(s)
+            s.soTimeout = 800
+            val q = ByteArray(50)
+            q[0] = 0x52; q[1] = 0x47; q[5] = 1; q[12] = 0x20
+            q[13] = 'C'.code.toByte(); q[14] = 'K'.code.toByte()
+            for (i in 15 until 45) q[i] = 'A'.code.toByte()
+            q[47] = 0x21; q[49] = 1
+            s.send(DatagramPacket(q, q.size, InetAddress.getByName(ip), 137))
+            val buf = ByteArray(1024)
+            val p = DatagramPacket(buf, buf.size)
+            s.receive(p)
+            if (p.length < 57 + 18 || (buf[56].toInt() and 0xFF) == 0) null
+            else String(buf, 57, 15, Charsets.US_ASCII).trim().takeIf { it.isNotBlank() }
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun deviceName(net: Network, ip: String): String {
+        netbiosName(net, ip)?.let { return it }
+        return try {
+            val h = InetAddress.getByName(ip).canonicalHostName
+            if (h == null || h == ip) "" else h.removeSuffix(".").take(40)
+        } catch (_: Exception) {
+            ""
         }
     }
 
@@ -1398,8 +1636,11 @@ class NetScanner(private val ctx: Context) {
             }
             if (h.server.isNotBlank()) ev += "웹서버: ${h.server.take(40)}"
         }
+        // Fing식 기기 식별: NetBIOS 이름 → 역방향 DNS 이름
+        val nm = deviceName(net, ip)
+        if (nm.isNotBlank() && CAM_NAME.containsMatchIn(nm)) { score += 4; ev += "기기 이름에 카메라 흔적: $nm" }
         if (ev.isEmpty()) ev += "열린 포트: ${ports.joinToString()}"
-        return HostResult(ip, ports, ev.distinct(), score, isGw, title.ifBlank { if (isGw) "공유기" else "" })
+        return HostResult(ip, ports, ev.distinct(), score, isGw, title.ifBlank { if (isGw) "공유기" else "" }, nm)
     }
 }
 
@@ -1525,6 +1766,7 @@ fun App() {
         if (requiredPermissions().any { !ctx.hasPerm(it) }) launcher.launch(requiredPermissions())
     }
     var tab by rememberSaveable { mutableIntStateOf(0) }
+    BackHandler(enabled = tab != 0) { tab = 0 }
 
     CompositionLocalProvider(LocalRequestPerms provides request) {
         Box(Modifier.fillMaxSize()) {
@@ -1540,16 +1782,17 @@ fun App() {
                     key(permTick) {
                         when (t) {
                             0 -> HomeScreen(vm) { tab = it }
-                            1 -> LensScreen(vm)
+                            1 -> LensScreen(vm) { tab = 0 }
                             2 -> WifiScreen(vm)
                             3 -> NetworkScreen(vm)
                             4 -> BleScreen(vm)
-                            else -> ChecklistScreen(vm)
+                            5 -> ChecklistScreen(vm)
+                            else -> HistoryScreen(vm) { tab = 0 }
                         }
                     }
                 }
             }
-            FloatingNav(tab, { tab = it }, Modifier.align(Alignment.BottomCenter))
+            FloatingNav(if (tab > 5) 0 else tab, { tab = it }, Modifier.align(Alignment.BottomCenter))
         }
     }
 }
@@ -2020,10 +2263,12 @@ fun HomeScreen(vm: RoomGuardViewModel, go: (Int) -> Unit) {
     val w = vm.wifiReport
     val n = vm.netReport
     val wifiLevel = w?.let { worst(it.findings.map { f -> f.level }.filter { l -> l != Level.INFO }) ?: Level.OK }
-    val netSus = n?.hosts?.count { it.level >= Level.WARN } ?: 0
-    val netLevel = n?.let { worst(it.hosts.map { h -> h.level }.filter { l -> l != Level.INFO }) ?: Level.OK }
-    val bleSus = vm.bleDevices.count { it.level >= Level.WARN }
-    val bleLevel = if (!vm.bleDone) null else worst(vm.bleDevices.map { it.level }.filter { it != Level.INFO }) ?: Level.OK
+    val netHosts = n?.hosts?.filter { !vm.isMine("net:${it.ip}") } ?: emptyList()
+    val netSus = netHosts.count { it.level >= Level.WARN }
+    val netLevel = n?.let { worst(netHosts.map { h -> h.level }.filter { l -> l != Level.INFO }) ?: Level.OK }
+    val bleMine = vm.bleDevices.filter { !vm.isMine("ble:${it.addr}") }
+    val bleSus = bleMine.count { it.level >= Level.WARN }
+    val bleLevel = if (!vm.bleDone) null else worst(bleMine.map { it.level }.filter { it != Level.INFO }) ?: Level.OK
     val lensLevel = if (!vm.lensUsed) null else if (vm.lensRecords > 0) Level.DANGER else Level.OK
     val checked = vm.checks.values.count { it }
 
@@ -2034,7 +2279,13 @@ fun HomeScreen(vm: RoomGuardViewModel, go: (Int) -> Unit) {
                 Spacer(Modifier.width(8.dp))
                 Text("ROOMGUARD", fontFamily = Mono, fontWeight = FontWeight.Bold, letterSpacing = 4.sp, fontSize = 14.sp)
                 Spacer(Modifier.weight(1f))
-                Text("ON-DEVICE", fontFamily = Mono, fontSize = 10.sp, letterSpacing = 2.sp, color = RG.Dim)
+                Text(
+                    "기록 ${vm.history.size}",
+                    fontSize = 12.sp, fontFamily = Mono, color = RG.Cyan,
+                    modifier = Modifier.clip(RoundedCornerShape(50)).background(RG.Cyan.copy(alpha = 0.12f))
+                        .border(1.dp, RG.Cyan.copy(alpha = 0.35f), RoundedCornerShape(50))
+                        .clickable { go(6) }.padding(horizontal = 12.dp, vertical = 6.dp),
+                )
             }
         }
         item {
@@ -2046,13 +2297,27 @@ fun HomeScreen(vm: RoomGuardViewModel, go: (Int) -> Unit) {
         item {
             Column(Modifier.padding(top = 18.dp)) {
                 NeonButton(
-                    if (scanning) "점검 중… ${(vm.fullProgress * 100).toInt()}%" else if (vm.fullDone) "다시 전체 점검" else "전체 자동 점검",
+                    if (scanning) "점검 중… ${(vm.fullProgress * 100).toInt()}%" else "원스톱 점검 시작",
                     Modifier.fillMaxWidth(), enabled = !scanning,
-                ) { vm.runFullScan() }
+                ) {
+                    vm.startOneStop()
+                    go(1)
+                }
                 if (scanning) NeonProgress(vm.fullProgress, Modifier.padding(top = 12.dp))
-                if (!scanning && (vm.fullDone || score != null) && !vm.lensUsed) {
+                if (!scanning) {
+                    Text(
+                        "자동 검사(와이파이·같은 망·블루투스)를 돌리는 동안 구역별로 렌즈 스윕을 안내하고, 끝나면 리포트를 저장해요.",
+                        fontSize = 12.sp, color = RG.Dim, lineHeight = 17.sp, textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                    )
                     Spacer(Modifier.height(10.dp))
-                    NeonButton("마무리: 렌즈 스윕 시작", Modifier.fillMaxWidth(), secondary = true) { go(1) }
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        NeonButton("자동 검사만", Modifier.weight(1f), secondary = true) { vm.runFullScan() }
+                        var saved by remember { mutableStateOf(false) }
+                        NeonButton(if (saved) "저장됨" else "결과 저장", Modifier.weight(1f), enabled = score != null && !saved, secondary = true) {
+                            saved = vm.saveReport()
+                        }
+                    }
                 }
             }
         }
@@ -2108,7 +2373,7 @@ fun HomeScreen(vm: RoomGuardViewModel, go: (Int) -> Unit) {
 // ── 1) 렌즈 화면 ─────────────────────────────────────────────────────────
 
 @Composable
-fun LensScreen(vm: RoomGuardViewModel) {
+fun LensScreen(vm: RoomGuardViewModel, onGuideDone: () -> Unit) {
     val ctx = LocalContext.current
     if (!ctx.hasPerm(Manifest.permission.CAMERA)) { PermissionNeeded("카메라"); return }
 
@@ -2247,8 +2512,34 @@ fun LensScreen(vm: RoomGuardViewModel) {
                     .clickable { suspects.clear(); vm.lensRecords = 0 }.padding(horizontal = 12.dp, vertical = 7.dp),
             )
         }
-        GlassSegmented(listOf("렌즈 반사 · 후면", "적외선 · 전면"), if (irMode) 1 else 0, Modifier.fillMaxWidth()) { irMode = it == 1 }
-        Spacer(Modifier.height(12.dp))
+        val g = vm.guideStep
+        if (g != null) {
+            val z = ZONES[g]
+            GlassCard(Modifier.fillMaxWidth().padding(bottom = 10.dp), glow = RG.Violet, padding = 14.dp, corner = 20.dp) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("STEP ${g + 1}/${ZONES.size}", fontSize = 11.sp, letterSpacing = 2.sp, color = RG.Cyan, fontFamily = Mono, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.width(8.dp))
+                    Text(z.title, fontSize = 16.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    if (vm.fullBusy) Text("자동 검사 ${(vm.fullProgress * 100).toInt()}%", fontSize = 11.sp, color = RG.Sub, fontFamily = Mono)
+                    else Text("자동 검사 완료", fontSize = 11.sp, color = Level.OK.color(), fontFamily = Mono)
+                }
+                Text(z.hint, fontSize = 13.sp, color = RG.Sub, lineHeight = 18.sp, modifier = Modifier.padding(top = 6.dp, bottom = 10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    NeonButton("그만하기", Modifier.weight(1f), secondary = true) {
+                        vm.finishGuide()
+                        onGuideDone()
+                    }
+                    val last = g == ZONES.size - 1
+                    NeonButton(if (last) "끝내고 결과 보기" else "다음 구역", Modifier.weight(1.6f)) {
+                        vm.nextZone()
+                        if (last) onGuideDone()
+                    }
+                }
+            }
+        } else {
+            GlassSegmented(listOf("렌즈 반사 · 후면", "적외선 · 전면"), if (irMode) 1 else 0, Modifier.fillMaxWidth()) { irMode = it == 1 }
+            Spacer(Modifier.height(12.dp))
+        }
         Box(
             Modifier.fillMaxWidth().weight(1f)
                 .shadow(24.dp, RoundedCornerShape(28.dp), ambientColor = hudColor, spotColor = hudColor)
@@ -2445,8 +2736,13 @@ fun NetworkScreen(vm: RoomGuardViewModel) {
             items(r.notes) { FindingCard(it) }
             if (r.hosts.isNotEmpty()) item { SectionLabel("DEVICES · ${r.hosts.size}") }
             items(r.hosts) { h ->
-                val c = h.level.color()
-                GlassCard(Modifier.fillMaxWidth().padding(vertical = 5.dp), glow = if (h.level == Level.DANGER) c else null, padding = 14.dp) {
+                val mine = vm.isMine("net:${h.ip}")
+                val lv = if (mine) Level.INFO else h.level
+                val c = if (mine) RG.Dim else lv.color()
+                GlassCard(
+                    Modifier.fillMaxWidth().padding(vertical = 5.dp).alpha(if (mine) 0.6f else 1f),
+                    glow = if (lv == Level.DANGER) c else null, padding = 14.dp,
+                ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(
                             Modifier.size(34.dp).clip(RoundedCornerShape(10.dp)).background(c.copy(alpha = 0.14f)),
@@ -2455,15 +2751,19 @@ fun NetworkScreen(vm: RoomGuardViewModel) {
                         Spacer(Modifier.width(10.dp))
                         Column(Modifier.weight(1f)) {
                             Text(h.ip, fontWeight = FontWeight.Bold, fontSize = 15.sp, fontFamily = Mono)
-                            if (h.title.isNotBlank()) Text(h.title, fontSize = 12.sp, color = RG.Sub, maxLines = 1)
+                            val sub = listOf(h.title, h.name).filter { it.isNotBlank() }.distinct().joinToString(" · ")
+                            if (sub.isNotBlank()) Text(sub, fontSize = 12.sp, color = RG.Sub, maxLines = 1)
                         }
-                        LevelChip(h.level)
+                        if (mine) MineChip() else LevelChip(lv)
                     }
                     h.evidence.forEach {
                         Text("›  $it", fontSize = 13.sp, color = RG.Sub, lineHeight = 18.sp, modifier = Modifier.padding(top = 6.dp))
                     }
                     if (h.ports.isNotEmpty()) {
                         Text("PORTS  ${h.ports.joinToString(" · ")}", fontSize = 11.sp, color = RG.Dim, fontFamily = Mono, modifier = Modifier.padding(top = 8.dp))
+                    }
+                    Row(Modifier.padding(top = 10.dp)) {
+                        SmallPill(if (mine) "내 기기 해제" else "내 기기로 표시", RG.Sub) { vm.toggleMine("net:${h.ip}") }
                     }
                 }
             }
@@ -2474,16 +2774,43 @@ fun NetworkScreen(vm: RoomGuardViewModel) {
 // ── 4) 블루투스 화면 ──────────────────────────────────────────────────────
 
 @Composable
+fun SmallPill(text: String, color: Color, onClick: () -> Unit) {
+    val haptic = LocalHapticFeedback.current
+    Text(
+        text, fontSize = 12.sp, color = color, fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.clip(RoundedCornerShape(50)).background(color.copy(alpha = 0.10f))
+            .border(1.dp, color.copy(alpha = 0.35f), RoundedCornerShape(50))
+            .clickable {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onClick()
+            }
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+    )
+}
+
+@Composable
+fun MineChip() {
+    Text(
+        "내 기기", color = RG.Sub, fontSize = 11.sp, fontWeight = FontWeight.Bold,
+        modifier = Modifier.clip(RoundedCornerShape(50)).background(Color(0x14FFFFFF))
+            .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(50)).padding(horizontal = 9.dp, vertical = 3.dp),
+    )
+}
+
+@Composable
 fun BleScreen(vm: RoomGuardViewModel) {
     val ctx = LocalContext.current
     val perm = if (Build.VERSION.SDK_INT >= 31) Manifest.permission.BLUETOOTH_SCAN else Manifest.permission.ACCESS_FINE_LOCATION
     if (!ctx.hasPerm(perm)) { PermissionNeeded("주변 기기(블루투스)"); return }
+    DisposableEffect(Unit) { onDispose { vm.stopTrack() } }
+    if (vm.trackAddr != null) { TrackerView(vm); return }
+
     val list = vm.bleDevices
-    val trackers = list.filter { it.level >= Level.WARN }
+    val trackers = list.filter { it.level >= Level.WARN && !vm.isMine("ble:${it.addr}") }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 18.dp, end = 18.dp, bottom = 120.dp)) {
         item {
             Column {
-                ScreenHeader("BLUETOOTH", "블루투스 · 추적기", "에어태그·갤럭시 스마트태그 같은 추적기와, 이름이 카메라처럼 보이는 블루투스 기기를 찾아요.")
+                ScreenHeader("BLUETOOTH", "블루투스 · 추적기", "에어태그·갤럭시 스마트태그 같은 추적기와, 이름이 카메라처럼 보이는 블루투스 기기를 찾아요. 의심 기기는 '위치 추적'으로 숨긴 곳까지 따라가 보세요.")
                 NeonButton(if (vm.bleBusy) "스캔 중…" else "20초 스캔", Modifier.fillMaxWidth(), enabled = !vm.bleBusy) { vm.runBleScan() }
                 if (vm.bleBusy) NeonProgress(vm.bleProgress, Modifier.padding(top = 12.dp))
                 vm.bleError?.let { Spacer(Modifier.height(8.dp)); FindingCard(Finding(Level.WARN, it)) }
@@ -2493,16 +2820,21 @@ fun BleScreen(vm: RoomGuardViewModel) {
                         if (trackers.isEmpty()) Finding(Level.OK, "추적기·카메라 의심 기기 없음", "블루투스 기기 ${list.size}개를 확인했어요.")
                         else Finding(
                             trackers.maxOf { it.level }, "주의할 기기 ${trackers.size}개",
-                            "신호가 -55dBm보다 세면 1m 안에 있어요. 폰을 들고 다니며 막대가 가장 많이 차는 곳을 찾아보세요. 동행이나 옆방 투숙객 물건일 수도 있어요.",
+                            "'위치 추적'을 누르면 가까워질수록 삐 소리가 빨라져요. 내 이어폰·워치라면 '내 기기'로 표시해 두면 다음부터 경고에서 빠져요.",
                         ),
                     )
                 }
             }
         }
         if (list.isNotEmpty()) item { SectionLabel("DEVICES · ${list.size}") }
-        items(list) { d ->
-            val c = if (d.level >= Level.WARN) d.level.color() else RG.Cyan
-            GlassCard(Modifier.fillMaxWidth().padding(vertical = 4.dp), glow = if (d.level == Level.DANGER) c else null, padding = 12.dp, corner = 18.dp) {
+        items(list, key = { it.addr }) { d ->
+            val mine = vm.isMine("ble:${d.addr}")
+            val lv = if (mine) Level.INFO else d.level
+            val c = if (mine) RG.Dim else if (lv >= Level.WARN) lv.color() else RG.Cyan
+            GlassCard(
+                Modifier.fillMaxWidth().padding(vertical = 4.dp).alpha(if (mine) 0.6f else 1f),
+                glow = if (lv == Level.DANGER) c else null, padding = 12.dp, corner = 18.dp,
+            ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     SignalBars(d.rssi, c)
                     Spacer(Modifier.width(12.dp))
@@ -2513,10 +2845,75 @@ fun BleScreen(vm: RoomGuardViewModel) {
                             fontSize = 12.sp, color = RG.Sub, lineHeight = 16.sp,
                         )
                     }
-                    LevelChip(d.level)
+                    if (mine) MineChip() else LevelChip(lv)
+                }
+                Row(Modifier.padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SmallPill("위치 추적", RG.Cyan) { vm.startTrack(d) }
+                    SmallPill(if (mine) "내 기기 해제" else "내 기기", RG.Sub) { vm.toggleMine("ble:${d.addr}") }
                 }
             }
         }
+    }
+}
+
+/** 신호 세기 추적 — 가까워질수록 삐 소리가 빨라지고 원이 커진다 */
+@Composable
+fun TrackerView(vm: RoomGuardViewModel) {
+    val tone = remember { try { ToneGenerator(AudioManager.STREAM_NOTIFICATION, 90) } catch (_: Exception) { null } }
+    val view = LocalView.current
+    DisposableEffect(Unit) {
+        view.keepScreenOn = true
+        onDispose {
+            view.keepScreenOn = false
+            tone?.release()
+        }
+    }
+    var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            now = SystemClock.elapsedRealtime()
+            val rr = vm.trackRssi
+            if (rr != null && now - vm.trackLastSeen < 4000) {
+                try { tone?.startTone(ToneGenerator.TONE_PROP_BEEP, 60) } catch (_: Exception) {}
+                val kk = (rr + 95).coerceIn(0, 55) / 55f
+                delay((1400 - 1250 * kk).toLong())
+            } else {
+                delay(500)
+            }
+        }
+    }
+    val r = vm.trackRssi
+    val fresh = r != null && now - vm.trackLastSeen < 4000
+    val k = if (r != null && fresh) (r + 95).coerceIn(0, 55) / 55f else 0f
+    val anim by animateFloatAsState(k, tween(400), label = "k")
+    val col = when {
+        !fresh -> RG.Dim
+        k > 0.7f -> Level.DANGER.color()
+        k > 0.4f -> Level.WARN.color()
+        else -> RG.Cyan
+    }
+    val t = rememberInfiniteTransition(label = "trk")
+    val wave by t.animateFloat(0f, 1f, infiniteRepeatable(tween(1200, easing = LinearEasing)), label = "w")
+
+    Column(Modifier.fillMaxSize().padding(start = 18.dp, end = 18.dp, bottom = 110.dp)) {
+        ScreenHeader("SIGNAL TRACKER", "위치 추적", "폰을 들고 방 안을 천천히 움직이세요. 가까워질수록 삐 소리가 빨라지고 숫자가 커져요. -50dBm 근처면 손 닿는 거리예요.")
+        Text(vm.trackName, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.align(Alignment.CenterHorizontally))
+        Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+            Canvas(Modifier.fillMaxWidth(0.85f).aspectRatio(1f)) {
+                val c = center
+                val maxR = size.minDimension / 2f
+                for (i in 1..4) drawCircle(Color(0x18FFFFFF), maxR * i / 4f, c, style = Stroke(1.5f))
+                if (fresh) drawCircle(col.copy(alpha = 0.5f * (1f - wave)), maxR * wave, c, style = Stroke(3f))
+                val core = maxR * (0.12f + 0.6f * anim)
+                drawCircle(Brush.radialGradient(listOf(col.copy(alpha = 0.55f), Color.Transparent), center = c, radius = core * 1.6f), core * 1.6f, c)
+                drawCircle(col, core * 0.3f, c)
+            }
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(if (r != null && fresh) "$r" else "--", fontSize = 56.sp, fontWeight = FontWeight.Black)
+                Text(if (r != null && fresh) "dBm · ${proximity(r)}" else "신호 기다리는 중…", fontSize = 13.sp, color = RG.Sub)
+            }
+        }
+        NeonButton("추적 끝내기", Modifier.fillMaxWidth(), secondary = true) { vm.stopTrack() }
     }
 }
 
@@ -2544,6 +2941,8 @@ fun ChecklistScreen(vm: RoomGuardViewModel) {
             Column {
                 ScreenHeader("MANUAL SWEEP", "직접 점검", "몰카는 주로 아래 물건에 숨겨요. 렌즈 탭을 켜고 하나씩 확인하면서 체크하세요.")
                 MagnetCard()
+                Spacer(Modifier.height(12.dp))
+                UltrasonicCard()
                 SectionLabel("CHECKLIST · $done/${CHECKLIST.size}")
                 NeonProgress(done / CHECKLIST.size.toFloat(), Modifier.padding(bottom = 10.dp))
             }
@@ -2639,6 +3038,230 @@ fun MagnetCard() {
             )
             Spacer(Modifier.height(10.dp))
             NeonButton(if (base == null) "기준 잡기" else "기준 다시 잡기", Modifier.fillMaxWidth(), secondary = true) { base = mag }
+        }
+    }
+}
+
+// ── 초음파 스윕 (Glint식 음향 검사, 실험 기능) ─────────────────────────────
+
+/** 제자리 radix-2 FFT */
+fun fft(re: DoubleArray, im: DoubleArray) {
+    val n = re.size
+    var j = 0
+    for (i in 1 until n) {
+        var bit = n shr 1
+        while (j and bit != 0) { j = j xor bit; bit = bit shr 1 }
+        j = j xor bit
+        if (i < j) {
+            var t = re[i]; re[i] = re[j]; re[j] = t
+            t = im[i]; im[i] = im[j]; im[j] = t
+        }
+    }
+    var len = 2
+    while (len <= n) {
+        val ang = -2.0 * PI / len
+        val wr = cos(ang)
+        val wi = sin(ang)
+        val half = len / 2
+        var i = 0
+        while (i < n) {
+            var cr = 1.0
+            var ci = 0.0
+            for (k in 0 until half) {
+                val a = i + k
+                val b = a + half
+                val vr = re[b] * cr - im[b] * ci
+                val vi = re[b] * ci + im[b] * cr
+                re[b] = re[a] - vr; im[b] = im[a] - vi
+                re[a] += vr; im[a] += vi
+                val ncr = cr * wr - ci * wi
+                ci = cr * wi + ci * wr
+                cr = ncr
+            }
+            i += len
+        }
+        len = len shl 1
+    }
+}
+
+class UltraFrame(val bands: FloatArray, val avgDb: Float, val peakHz: Int, val peakProm: Float)
+
+@SuppressLint("MissingPermission")
+@Composable
+fun UltrasonicCard() {
+    val ctx = LocalContext.current
+    var granted by remember { mutableStateOf(ctx.hasPerm(Manifest.permission.RECORD_AUDIO)) }
+    var running by remember { mutableStateOf(false) }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        granted = it
+        if (it) running = true
+    }
+    var frame by remember { mutableStateOf<UltraFrame?>(null) }
+    var base by remember { mutableStateOf<Float?>(null) }
+    var err by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(running) {
+        if (!running) return@LaunchedEffect
+        err = null
+        withContext(Dispatchers.Default) {
+            val rate = 48000
+            val n = 2048
+            val am = ctx.getSystemService(AudioManager::class.java)
+            val unprocessed = am?.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED) == "true"
+            val source = if (unprocessed) MediaRecorder.AudioSource.UNPROCESSED else MediaRecorder.AudioSource.VOICE_RECOGNITION
+            val minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+            val rec = try {
+                AudioRecord(source, rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, max(minBuf, n * 4))
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) { err = "마이크를 열 수 없어요"; running = false }
+                return@withContext
+            }
+            if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                rec.release()
+                withContext(Dispatchers.Main) { err = "마이크를 열 수 없어요"; running = false }
+                return@withContext
+            }
+            val buf = ShortArray(n)
+            val re = DoubleArray(n)
+            val im = DoubleArray(n)
+            val win = DoubleArray(n) { 0.5 - 0.5 * cos(2.0 * PI * it / (n - 1)) }
+            val binHz = rate.toDouble() / n
+            val lo = (15000 / binHz).toInt()
+            val hi = (23500 / binHz).toInt()
+            val bandsN = 24
+            try {
+                rec.startRecording()
+                while (isActive) {
+                    var off = 0
+                    while (off < n) {
+                        val r = rec.read(buf, off, n - off)
+                        if (r <= 0) break
+                        off += r
+                    }
+                    for (i in 0 until n) { re[i] = buf[i] / 32768.0 * win[i]; im[i] = 0.0 }
+                    fft(re, im)
+                    val db = DoubleArray(hi - lo) { k ->
+                        val b = lo + k
+                        10.0 * log10((re[b] * re[b] + im[b] * im[b]) / n + 1e-14)
+                    }
+                    val per = db.size / bandsN
+                    val bands = FloatArray(bandsN) { bi -> db.copyOfRange(bi * per, (bi + 1) * per).average().toFloat() }
+                    val sortedDb = db.sorted()
+                    val median = sortedDb[sortedDb.size / 2]
+                    // 17kHz 이상에서 가장 튀는 좁은 피크 (전자기기 고주파음·초음파 비컨 후보)
+                    val from = ((17000 / binHz).toInt() - lo).coerceAtLeast(0)
+                    var pk = from
+                    for (k in from until db.size) if (db[k] > db[pk]) pk = k
+                    val f = UltraFrame(bands, db.average().toFloat(), ((lo + pk) * binHz).toInt(), (db[pk] - median).toFloat())
+                    withContext(Dispatchers.Main) { frame = f }
+                }
+            } catch (_: Exception) {
+            } finally {
+                try { rec.stop() } catch (_: Exception) {}
+                rec.release()
+            }
+        }
+    }
+
+    val f = frame
+    val strongPeak = running && f != null && f.peakProm > 22f
+    val lvl = when {
+        !running || f == null -> null
+        strongPeak -> Level.WARN
+        base != null && f.avgDb - (base ?: 0f) > 10f -> Level.WARN
+        else -> Level.OK
+    }
+    val accent = lvl?.color() ?: RG.Violet
+    GlassCard(Modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("ULTRASONIC · 실험", fontSize = 11.sp, letterSpacing = 3.sp, color = accent, fontFamily = Mono, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+            if (lvl != null) LevelChip(lvl)
+        }
+        Canvas(Modifier.fillMaxWidth().height(70.dp).padding(top = 10.dp)) {
+            val bands = f?.bands
+            val n = 24
+            val bw = size.width / n
+            for (i in 0 until n) {
+                val v = if (bands != null && running) ((bands[i] + 110f) / 70f).coerceIn(0.03f, 1f) else 0.03f
+                val h = size.height * v
+                drawRoundRect(
+                    Brush.verticalGradient(listOf(accent, RG.Cyan.copy(alpha = 0.4f)), startY = size.height - h, endY = size.height),
+                    topLeft = Offset(i * bw + bw * 0.15f, size.height - h), size = GSize(bw * 0.7f, h),
+                    cornerRadius = CornerRadius(3f),
+                )
+            }
+        }
+        Text("15kHz", fontSize = 10.sp, color = RG.Dim, fontFamily = Mono)
+        Text(
+            when {
+                err != null -> err ?: ""
+                !running -> "사람 귀에 안 들리는 고주파(17~23kHz)를 마이크로 훑어요. 일부 전자기기·도청기·초음파 비컨이 내는 소리를 찾는 보조 검사예요."
+                strongPeak && f != null -> "약 ${"%.1f".format(f.peakHz / 1000f)}kHz에서 튀는 고주파음이 있어요. 소리가 커지는 쪽으로 폰을 옮겨 보세요. TV·충전기·형광등도 낼 수 있어요."
+                else -> "특별히 튀는 고주파음은 없어요. 의심 물건 가까이 폰 아래쪽(마이크)을 대 보세요."
+            },
+            fontSize = 13.sp, color = RG.Sub, lineHeight = 19.sp, modifier = Modifier.padding(top = 8.dp),
+        )
+        Spacer(Modifier.height(10.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            NeonButton(if (running) "멈추기" else "듣기 시작", Modifier.weight(1f), secondary = running) {
+                if (running) running = false
+                else if (granted) running = true
+                else launcher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+            NeonButton("기준 잡기", Modifier.weight(1f), enabled = running && f != null, secondary = true) { base = f?.avgDb }
+        }
+    }
+}
+
+// ── 6) 점검 기록 ─────────────────────────────────────────────────────────
+
+@Composable
+fun HistoryScreen(vm: RoomGuardViewModel, onBack: () -> Unit) {
+    val ctx = LocalContext.current
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 18.dp, end = 18.dp, bottom = 120.dp)) {
+        item {
+            Column {
+                Text(
+                    "‹ 홈", fontSize = 14.sp, color = RG.Cyan,
+                    modifier = Modifier.padding(top = 8.dp).clip(RoundedCornerShape(50)).clickable(onClick = onBack).padding(horizontal = 6.dp, vertical = 4.dp),
+                )
+                ScreenHeader("HISTORY", "점검 기록", "점검이 끝날 때마다 숙소 와이파이 이름과 날짜, 점수가 이 폰에만 저장돼요. 공유로 리포트를 보낼 수 있어요.")
+            }
+        }
+        if (vm.history.isEmpty()) {
+            item { Text("아직 저장된 기록이 없어요. 홈에서 원스톱 점검을 해 보세요.", color = RG.Sub, fontSize = 14.sp) }
+        }
+        items(vm.history, key = { it.time }) { r ->
+            var open by remember { mutableStateOf(false) }
+            val c = when {
+                r.score >= 85 -> Level.OK.color()
+                r.score >= 60 -> Level.WARN.color()
+                else -> Level.DANGER.color()
+            }
+            GlassCard(Modifier.fillMaxWidth().padding(vertical = 5.dp), padding = 14.dp, onClick = { open = !open }) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        Modifier.size(48.dp).clip(CircleShape).background(c.copy(alpha = 0.14f)).border(2.dp, c, CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) { Text("${r.score}", fontWeight = FontWeight.Black, fontSize = 17.sp, color = c) }
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(r.place, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                        Text(formatTime(r.time), fontSize = 12.sp, color = RG.Sub, fontFamily = Mono)
+                    }
+                    Text(if (open) "▴" else "▾", color = RG.Sub, fontSize = 16.sp)
+                }
+                if (open) {
+                    r.lines.forEach { Text(it, fontSize = 13.sp, color = RG.Sub, lineHeight = 18.sp, modifier = Modifier.padding(top = 4.dp)) }
+                    Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SmallPill("리포트 공유", RG.Cyan) {
+                            val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, vm.shareText(r))
+                            ctx.startActivity(Intent.createChooser(send, "리포트 공유"))
+                        }
+                        SmallPill("삭제", Level.DANGER.color()) { vm.deleteRecord(r) }
+                    }
+                }
+            }
         }
     }
 }
