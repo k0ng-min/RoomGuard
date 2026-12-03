@@ -79,3 +79,19 @@ dependencies {
     implementation("androidx.camera:camera-lifecycle:$camerax")
     implementation("androidx.camera:camera-view:$camerax")
 }
+
+// Robolectric의 안드로이드 런타임을 Gradle로 미리 받아 테스트를 오프라인 모드로 실행 (CI에서 런타임 다운로드 실패 방지)
+val robolectricRuntime: Configuration by configurations.creating
+
+dependencies {
+    robolectricRuntime("org.robolectric:android-all-instrumented:14-robolectric-10818077-i7")
+}
+
+tasks.withType<Test>().configureEach {
+    val rt = robolectricRuntime
+    inputs.files(rt)
+    systemProperty("robolectric.offline", "true")
+    doFirst {
+        systemProperty("robolectric.dependency.dir", rt.singleFile.parentFile.absolutePath)
+    }
+}
