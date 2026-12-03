@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 앱 시작 순간부터 배경을 앱과 같은 남색으로: 흰 화면 깜빡임 방지 -->
+    <style name="Theme.RoomGuard" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/rg_bg</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>
